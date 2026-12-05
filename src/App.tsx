@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { useRTSASStore, isTreatmentTimelineEvent, isHistoricalPatient, requiresInitialAvpuO2Gate } from './store/useRTSASStore';
 import { useAssessmentReminders, useGlobalCountdownTicker } from './hooks/useTimers';
 import { usePatientData, useWebSocketAlerts } from './hooks/useBackend';
+import { maskHN } from './utils/hnMask';
 // Layout & Navigation
 import { Header, Sidebar, StatusBar } from './components/layout';
 
@@ -419,7 +420,7 @@ export default function App() {
                     🔒 แฟ้มประวัติการรักษาย้อนหลัง (โหมดอ่านอย่างเดียว)
                   </span>
                   <span className="text-[11px] text-amber-900">
-                    HN: <strong>{selectedPatient.hn}</strong> | เวลามาถึง ER: {new Date(selectedPatient.arrivalTime).toLocaleString('th-TH')}
+                    <strong>{maskHN(selectedPatient.hn).replace(/^HN\*{4}/, 'HN******')}</strong> | เวลามาถึง ER: {new Date(selectedPatient.arrivalTime).toLocaleString('th-TH')}
                     {currentData?.treatmentCompleted && ' | ✅ สิ้นสุดการรักษาแล้ว'}
                     {currentData?.sepsisRuledOut && ' | 🟢 แพทย์ Rule Out Sepsis'}
                   </span>

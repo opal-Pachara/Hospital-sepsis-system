@@ -31,6 +31,8 @@ export interface TreatedCaseItem {
   treated_by: string;
   outcome_label: string;
   chief_complaint?: string;
+  timeline_json?: string | null;
+  er_discharge_note?: string | null;
   vitals?: {
     sbp: number | null;
     dbp: number | null;
@@ -54,6 +56,45 @@ function escapeCSV(val: string | number | null | undefined): string {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
+}
+
+export function extractErDischargeNote(
+  caseItem: Pick<TreatedCaseItem, 'er_discharge_note' | 'timeline_json'>,
+  fallbackTimeline?: Array<{ actionText?: string; metadata?: Record<string, unknown> }>,
+): string | null {
+  if (caseItem.er_discharge_note && caseItem.er_discharge_note.trim()) {
+    return caseItem.er_discharge_note.trim();
+  }
+
+  const parseEvents = (): Array<{ actionText?: string; metadata?: Record<string, unknown> }> => {
+    if (caseItem.timeline_json) {
+      try {
+        const parsed = JSON.parse(caseItem.timeline_json);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {
+        // Ignore malformed JSON and try fallback timeline
+      }
+    }
+    return Array.isArray(fallbackTimeline) ? fallbackTimeline : [];
+  };
+
+  const events = parseEvents();
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    const meta = ev?.metadata;
+    if (meta && meta.event === 'er_completion_note' && typeof meta.erNote === 'string' && meta.erNote.trim()) {
+      return meta.erNote.trim();
+    }
+    const text = typeof ev?.actionText === 'string' ? ev.actionText : '';
+    if (text.includes('เขียนรายละเอียดจากห้องฉุกเฉิน')) {
+      const idx = text.lastIndexOf('—');
+      if (idx !== -1) {
+        const extracted = text.slice(idx + 1).trim();
+        if (extracted) return extracted;
+      }
+    }
+  }
+  return null;
 }
 
 export default memo(function TreatedDashboard({
@@ -213,6 +254,7 @@ export default memo(function TreatedDashboard({
             treatment_completed_at: pData?.treatmentCompletedAt || null,
             treated_by: 'ทีมแพทย์/พยาบาล ER',
             outcome_label: outcome,
+            er_discharge_note: extractErDischargeNote({}, pData?.timeline),
           };
         });
         setCases(fallbackCases);
@@ -432,22 +474,26 @@ export default memo(function TreatedDashboard({
         'ระดับความเสี่ยง',
         'เวลามาถึง ER',
         'เวลาที่รักษาเสร็จ',
-        'ผลการรักษา',
+        'รายละเอียดการจำหน่ายออกจากห้องฉุกเฉิน',
         'ผู้ให้การรักษา',
       ],
-      ...filteredCases.map((c) => [
-        c.masked_hn,
-        c.gender,
-        c.age > 0 ? c.age : '',
-        c.news_score,
-        c.risk_level,
-        c.arrival_time,
-        c.treatment_completed_at
-          ? new Date(c.treatment_completed_at).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
-          : '',
-        c.outcome_label,
-        currentUserRoleTh || c.treated_by || '',
-      ]),
+      ...filteredCases.map((c) => {
+        const storePatientData = useRTSASStore.getState().patientData;
+        const dischargeNote = extractErDischargeNote(c, storePatientData[c.id]?.timeline) || c.outcome_label;
+        return [
+          c.masked_hn,
+          c.gender,
+          c.age > 0 ? c.age : '',
+          c.news_score,
+          c.risk_level,
+          c.arrival_time,
+          c.treatment_completed_at
+            ? new Date(c.treatment_completed_at).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
+            : '',
+          dischargeNote,
+          currentUserRoleTh || c.treated_by || '',
+        ];
+      }),
     ];
 
     const csvContent = '\uFEFF' + summaryRows.map((r) => r.map(escapeCSV).join(',')).join('\n');
@@ -1141,7 +1187,7 @@ export default memo(function TreatedDashboard({
                     <th className="py-2.5 px-3 text-center">คะแนนเตือนภัย (NEWS)</th>
                     <th className="py-2.5 px-3 text-center">เวลามาถึง ER</th>
                     <th className="py-2.5 px-3 text-center">เวลาเสร็จสิ้น</th>
-                    <th className="py-2.5 px-3 text-center">ผลการรักษา</th>
+                    <th className="py-2.5 px-3 text-center">รายละเอียดการจำหน่ายออกจากห้องฉุกเฉิน</th>
                     <th className="py-2.5 px-3 text-center">ผู้ให้การรักษา</th>
                     <th className="py-2.5 px-3 text-center">การดำเนินการ</th>
                   </tr>
@@ -1149,6 +1195,8 @@ export default memo(function TreatedDashboard({
                 <tbody className="divide-y divide-slate-100">
                   {filteredCases.map((c) => {
                     const isHigh = c.news_score >= 5;
+                    const storeTimeline = useRTSASStore.getState().patientData[c.id]?.timeline;
+                    const dischargeDetail = extractErDischargeNote(c, storeTimeline) || c.outcome_label;
                     return (
                       <tr key={c.id} className="hover:bg-slate-50 transition-colors">
                         <td className="py-2 px-3.5 font-mono font-bold text-slate-800">
@@ -1187,8 +1235,14 @@ export default memo(function TreatedDashboard({
                         </td>
                         <td className="py-2 px-3 text-center">
                           <span
+                            title={dischargeDetail}
                             style={{
-                              padding: '2px 8px',
+                              display: 'inline-block',
+                              maxWidth: '240px',
+                              whiteSpace: 'normal',
+                              wordBreak: 'break-word',
+                              lineHeight: 1.4,
+                              padding: '3px 9px',
                               borderRadius: '8px',
                               fontSize: '10px',
                               fontWeight: 700,
@@ -1216,7 +1270,7 @@ export default memo(function TreatedDashboard({
                                 }`,
                             }}
                           >
-                            {c.outcome_label}
+                            {dischargeDetail}
                           </span>
                         </td>
                         <td className="py-2 px-3 text-center text-slate-600">

@@ -112,16 +112,12 @@ export function AdminLayout({
 
         {/* Left: Title + Hospital Details */}
         <div className="flex items-center gap-3">
-          <div
-            className="w-10 h-10 rounded-xl flex items-center justify-center text-xl font-bold shadow-xs flex-shrink-0"
-            style={{
-              background: 'linear-gradient(135deg, #eff6ff, #dbeafe)',
-              border: '1px solid #bfdbfe',
-              color: '#2563eb',
-            }}
-          >
-            🛡️
-          </div>
+          <img
+            src="/rtsas-logo.png"
+            alt="RTSAS — Real-Time Sepsis Alert System"
+            className="h-10 w-auto object-contain flex-shrink-0 select-none"
+          />
+          <div className="h-8 w-px bg-slate-200 flex-shrink-0" />
           <div>
             <div className="flex items-center gap-2">
               <span className="text-base font-black text-slate-800 tracking-tight">

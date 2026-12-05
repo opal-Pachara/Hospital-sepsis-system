@@ -48,9 +48,12 @@ export default function Header({ onNavigateAdmin }: { onNavigateAdmin?: () => vo
 
         {/* Left — Hospital Logo & Name */}
         <div className="flex items-center gap-3.5">
-          <div className="w-12 h-12 rounded-2xl flex items-center justify-center text-2xl font-black text-white shadow-lg" style={{ background: 'linear-gradient(135deg, #2563eb, #0891b2)', boxShadow: '0 4px 14px rgba(37,99,235,.3)' }}>
-            🏥
-          </div>
+          <img
+            src="/rtsas-logo.png"
+            alt="RTSAS — Real-Time Sepsis Alert System"
+            className="h-12 w-auto object-contain flex-shrink-0 select-none"
+          />
+          <div className="h-9 w-px bg-slate-200 flex-shrink-0" />
           <div>
             <div className="text-lg font-black text-slate-800 tracking-tight">โรงพยาบาลบางคล้า</div>
             <div className="text-xs font-semibold text-slate-500">ห้องอุบัติเหตุและฉุกเฉิน · จังหวัดฉะเชิงเทรา</div>

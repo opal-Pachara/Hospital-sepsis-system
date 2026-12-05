@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { maskHN } from '../utils/hnMask';
-import type { DailySummaryItem, TreatedCaseItem } from '../pages/TreatedDashboard';
+import { extractErDischargeNote, type DailySummaryItem, type TreatedCaseItem } from '../pages/TreatedDashboard';
 
 describe('Treated Patients Daily Dashboard — Logic & PDPA Compliance', () => {
   it('masks HN to last 4 digits for PDPA compliance', () => {
@@ -112,6 +112,29 @@ describe('Treated Patients Daily Dashboard — Logic & PDPA Compliance', () => {
 
     // Authenticated Nurse -> allowed
     expect(checkDashboardAccess(true, 'nurse')).toBe(true);
+  });
+
+  it('extracts ER discharge detail note from timeline_json and falls back to null when absent', () => {
+    const timelineJson = JSON.stringify([
+      {
+        id: 'tl_ernote_1',
+        actionText: '📝 เขียนรายละเอียดจากห้องฉุกเฉินโดย: Phanikarn Phuttharaksa — Admit ตึกผู้ป่วยใน',
+        metadata: {
+          event: 'er_completion_note',
+          erNote: 'Admit ตึกผู้ป่วยใน',
+          writtenBy: 'Phanikarn Phuttharaksa',
+        },
+      },
+    ]);
+    expect(extractErDischargeNote({ timeline_json: timelineJson })).toBe('Admit ตึกผู้ป่วยใน');
+    expect(
+      extractErDischargeNote({
+        timeline_json: JSON.stringify([
+          { actionText: '📝 เขียนรายละเอียดจากห้องฉุกเฉินโดย: พยาบาล ER — ส่งรักษาต่อ รพ.พุทธโสธร' },
+        ]),
+      }),
+    ).toBe('ส่งรักษาต่อ รพ.พุทธโสธร');
+    expect(extractErDischargeNote({ timeline_json: '[]' })).toBeNull();
   });
 });
 
