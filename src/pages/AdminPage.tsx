@@ -12,6 +12,10 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRTSASStore, type PatientMemoryAudit } from '../store/useRTSASStore';
 import { maskHN } from '../utils/hnMask';
 import { showToast } from '../components/common/Toast';
+import { authFetch } from '../utils/authSession';
+import ReliabilityTestPanel from './admin/ReliabilityTestPanel';
+import MonitoringConsolePanel from './admin/MonitoringConsolePanel';
+import CrossCheckWorkbenchPanel from './admin/CrossCheckWorkbenchPanel';
 import { extractErrorMessage } from '../utils/errorUtils';
 import SystemLogsModal from '../components/modals/SystemLogsModal';
 import {
@@ -19,9 +23,12 @@ import {
   matchesLogCategory,
   extractLogSummaryBadges,
   exportLogsAsCSV,
+  exportDataIntegrityLogsCSV,
+  downloadDataIntegritySnapshotCSV,
   exportLogsAsJSON,
   type LogCategory,
   type LogSummaryBadge,
+  type DataIntegritySnapshotResponse,
 } from '../utils/logHelpers';
 
 const LIGHT_BADGE_STYLES: Record<LogSummaryBadge['tone'], { bg: string; border: string; color: string }> = {
@@ -843,7 +850,7 @@ export default function AdminPage({ onBack }: AdminPageProps) {
   const [resetPasswordUser, setResetPasswordUser] = useState<UserRecord | null>(null);
   const [deleteTargetUser, setDeleteTargetUser] = useState<UserRecord | null>(null);
   const [isDeletingUser, setIsDeletingUser] = useState(false);
-  const [activeSection, setActiveSection] = useState<'status' | 'users' | 'tools'>('status');
+  const [activeSection, setActiveSection] = useState<'status' | 'monitoring' | 'crosscheck' | 'users' | 'tools' | 'reliability'>('status');
 
   // Logs controls & filters
   const [logFilter, setLogFilter] = useState<'ALL' | 'ERROR' | 'Warning' | 'Note'>('ALL');
@@ -854,6 +861,8 @@ export default function AdminPage({ onBack }: AdminPageProps) {
   const [expandedLogIds, setExpandedLogIds] = useState<Set<string | number>>(new Set());
   const [selectedLogForModal, setSelectedLogForModal] = useState<SystemLogItem | null>(null);
   const [showSystemLogsModal, setShowSystemLogsModal] = useState(false);
+  const [isTakingIntegritySnapshot, setIsTakingIntegritySnapshot] = useState(false);
+  const [lastIntegritySnapshot, setLastIntegritySnapshot] = useState<DataIntegritySnapshotResponse | null>(null);
 
   const toggleExpandLog = (id: string | number) => {
     setExpandedLogIds((prev) => {
@@ -884,11 +893,11 @@ export default function AdminPage({ onBack }: AdminPageProps) {
     if (!token) return;
     setIsLoadingUsers(true);
     try {
-      const res = await fetch(`${API_BASE}/auth/users`, { headers: authHeaders });
+      const res = await authFetch(`${API_BASE}/auth/users`, { headers: authHeaders });
       if (res.ok) {
         const data = await res.json();
         setUsers(data);
-      } else {
+      } else if (res.status !== 401) {
         showToast('ไม่สามารถดึงรายชื่อ users ได้', 'error');
       }
     } catch {
@@ -924,7 +933,7 @@ export default function AdminPage({ onBack }: AdminPageProps) {
   const loadLogs = useCallback(async () => {
     setIsLoadingLogs(true);
     try {
-      const res = await fetch(`${API_BASE}/api/system/logs?limit=100`);
+      const res = await fetch(`${API_BASE}/api/system/logs?limit=200`);
       if (res.ok) {
         const data = await res.json();
         setLogs(data.logs || []);
@@ -936,6 +945,37 @@ export default function AdminPage({ onBack }: AdminPageProps) {
       setIsLoadingLogs(false);
     }
   }, []);
+
+  // Capture on-demand Data Integrity Audit Snapshot & download CSV
+  const handleTakeDataIntegritySnapshot = async () => {
+    setIsTakingIntegritySnapshot(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/admin/data-integrity/snapshot`, {
+        method: 'POST',
+        headers: authHeaders,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(extractErrorMessage(err.detail, 'ไม่สามารถบันทึก Data Integrity Snapshot ได้'), 'error');
+        await loadLogs();
+        return;
+      }
+      const snapshot: DataIntegritySnapshotResponse = await res.json();
+      setLastIntegritySnapshot(snapshot);
+      downloadDataIntegritySnapshotCSV(snapshot);
+      const s = snapshot.summary;
+      const slaBadge = snapshot.within_10s_sla ? 'ผ่านเกณฑ์ ≤10s' : 'เกินเกณฑ์ >10s';
+      showToast(
+        `✅ บันทึก Audit Snapshot (${snapshot.snapshot_id}) และดาวน์โหลด CSV แล้ว: ${s.total_patients} ราย (${snapshot.fetch_duration_ms.toFixed(1)} ms · ${slaBadge}) | ครบถ้วน ${s.complete_count} · รอ AVPU/O₂ ${s.incomplete_pending_avpu_o2_count} · ขาดสัญญาณชีพ ${s.incomplete_missing_vitals_count}`,
+        s.anomaly_count > 0 || !snapshot.within_10s_sla ? 'warning' : 'success'
+      );
+      await loadLogs();
+    } catch {
+      showToast('ไม่สามารถเชื่อมต่อกับ backend เพื่อบันทึก Audit Snapshot', 'error');
+    } finally {
+      setIsTakingIntegritySnapshot(false);
+    }
+  };
 
   // Clear Logs
   const handleClearLogs = async () => {
@@ -1186,7 +1226,10 @@ export default function AdminPage({ onBack }: AdminPageProps) {
 
   const nav = [
     { id: 'status', icon: '📡', label: 'สถานะระบบ' },
-    { id: 'users', icon: '👥', label: 'จัดการผู้ใช้' }
+    { id: 'monitoring', icon: '🖥️', label: 'Monitoring Console' },
+    { id: 'crosscheck', icon: '🔬', label: 'ตรวจสอบไขว้ (Cross-Check)' },
+    { id: 'users', icon: '👥', label: 'จัดการผู้ใช้' },
+    { id: 'reliability', icon: '🧪', label: 'ทดสอบความเที่ยง (Reliability)' },
   ] as const;
 
   return (
@@ -1367,6 +1410,108 @@ export default function AdminPage({ onBack }: AdminPageProps) {
               </div>
             )}
 
+            {/* ─── Data Integrity Audit Snapshot Card ─── */}
+            <div style={{
+              marginTop: '16px', padding: '18px 20px', borderRadius: '14px',
+              background: 'linear-gradient(135deg, #f5f3ff 0%, #eff6ff 100%)',
+              border: '1px solid #c4b5fd',
+              boxShadow: '0 2px 10px rgba(109, 40, 217, 0.08)',
+              display: 'flex', flexDirection: 'column', gap: '12px',
+            }}>
+              <div style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                flexWrap: 'wrap', gap: '12px',
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <div style={{
+                    width: '38px', height: '38px', borderRadius: '10px',
+                    background: 'linear-gradient(135deg, #6d28d9, #2563eb)',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    fontSize: '18px', color: '#fff',
+                  }}>🔍</div>
+                  <div>
+                    <div style={{ fontSize: '14px', fontWeight: 800, color: '#1e293b' }}>
+                      ตรวจสอบความถูกต้องและความครบถ้วนของข้อมูล (Data Integrity Audit Snapshot)
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '2px' }}>
+                      ดึงข้อมูลผู้ป่วย ER วันนี้จาก HOSxP แบบ Read-Only เพื่อบันทึก Audit Log พร้อมส่งออก CSV เทียบกับเวชระเบียนต้นทาง 100%
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    id="btn-data-integrity-snapshot"
+                    onClick={handleTakeDataIntegritySnapshot}
+                    disabled={isTakingIntegritySnapshot}
+                    style={{
+                      padding: '9px 14px', borderRadius: '10px', fontSize: '12px', fontWeight: 800,
+                      cursor: isTakingIntegritySnapshot ? 'not-allowed' : 'pointer', fontFamily: 'inherit',
+                      border: 'none',
+                      background: isTakingIntegritySnapshot
+                        ? '#94a3b8'
+                        : 'linear-gradient(135deg, #6d28d9, #4f46e5)',
+                      color: '#ffffff', display: 'flex', alignItems: 'center', gap: '6px',
+                      boxShadow: isTakingIntegritySnapshot ? 'none' : '0 4px 12px rgba(109, 40, 217, 0.28)',
+                    }}
+                    title="ดึงข้อมูล HOSxP ปัจจุบันทั้งหมด บันทึกลง timestamp_logs.db และดาวน์โหลด CSV เพื่อตรวจสอบความถูกต้อง 100%"
+                  >
+                    <span>{isTakingIntegritySnapshot ? '⏳' : '📸'}</span>
+                    <span>
+                      {isTakingIntegritySnapshot
+                        ? 'กำลังบันทึก Snapshot...'
+                        : 'บันทึก Data Integrity Audit Snapshot & Export CSV'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setLogComponentFilter('DATA_INTEGRITY')}
+                    style={{
+                      padding: '9px 12px', borderRadius: '10px', fontSize: '11.5px', fontWeight: 700,
+                      cursor: 'pointer', fontFamily: 'inherit',
+                      border: '1px solid #c4b5fd', background: '#ffffff', color: '#5b21b6',
+                    }}
+                  >
+                    🔍 กรองดูเฉพาะ Data Integrity Logs
+                  </button>
+                </div>
+              </div>
+
+              {lastIntegritySnapshot && (
+                <div style={{
+                  display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
+                  gap: '10px', paddingTop: '10px', borderTop: '1px solid #ddd6fe',
+                }}>
+                  <InfoRow
+                    label="Snapshot ล่าสุด"
+                    value={lastIntegritySnapshot.snapshot_id}
+                  />
+                  <InfoRow
+                    label="เวลาดึงข้อมูล (SLA ≤10s)"
+                    value={`${lastIntegritySnapshot.fetch_duration_ms.toFixed(1)} ms (${lastIntegritySnapshot.within_10s_sla ? 'ผ่าน' : 'เกินเกณฑ์'})`}
+                  />
+                  <InfoRow
+                    label="ผู้ป่วย ER ทั้งหมด"
+                    value={`${lastIntegritySnapshot.summary.total_patients} ราย`}
+                  />
+                  <InfoRow
+                    label="ครบถ้วน 100%"
+                    value={`${lastIntegritySnapshot.summary.complete_count} ราย`}
+                  />
+                  <InfoRow
+                    label="รอ AVPU/O₂ · ขาดสัญญาณชีพ"
+                    value={`${lastIntegritySnapshot.summary.incomplete_pending_avpu_o2_count} · ${lastIntegritySnapshot.summary.incomplete_missing_vitals_count} ราย`}
+                  />
+                  <InfoRow
+                    label="พบเหตุผิดปกติ (Anomalies)"
+                    value={`${lastIntegritySnapshot.summary.anomaly_count} ราย`}
+                  />
+                </div>
+              )}
+            </div>
+
             {/* ─── Real-Time System Diagnostics Logs Table ─── */}
             <div style={{
               marginTop: '20px', padding: '20px', borderRadius: '16px',
@@ -1436,6 +1581,24 @@ export default function AdminPage({ onBack }: AdminPageProps) {
                   >
                     <span>🔄</span>
                     <span>{isLoadingLogs ? 'กำลังโหลด...' : 'รีเฟรช'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    id="btn-admin-export-data-integrity-csv"
+                    onClick={() => exportDataIntegrityLogsCSV(filteredLogs)}
+                    disabled={filteredLogs.length === 0}
+                    style={{
+                      padding: '6px 10px', borderRadius: '8px', fontSize: '11px', fontWeight: 700,
+                      cursor: filteredLogs.length === 0 ? 'not-allowed' : 'pointer', fontFamily: 'inherit',
+                      border: '1px solid #c4b5fd', background: '#f5f3ff', color: '#5b21b6',
+                      display: 'flex', alignItems: 'center', gap: '4px',
+                      opacity: filteredLogs.length === 0 ? 0.5 : 1,
+                    }}
+                    title="ส่งออกบันทึก Data Integrity (เวลาดึงข้อมูล, ค่าที่ดึงได้, ความครบถ้วน, เหตุผิดปกติ) เป็น CSV"
+                  >
+                    <span>📥</span>
+                    <span>Data Integrity (CSV)</span>
                   </button>
 
                   <button
@@ -1966,6 +2129,17 @@ export default function AdminPage({ onBack }: AdminPageProps) {
             )}
           </div>
         )}
+
+        {/* ═══════════════ SECTION: MONITORING CONSOLE ═══════════════ */}
+        {activeSection === 'monitoring' && (
+          <MonitoringConsolePanel onOpenFullLogs={() => setShowSystemLogsModal(true)} />
+        )}
+
+        {/* ═══════════════ SECTION: CROSS-CHECK WORKBENCH ═══════════════ */}
+        {activeSection === 'crosscheck' && <CrossCheckWorkbenchPanel />}
+
+        {/* ═══════════════ SECTION: RELIABILITY TEST ═══════════════ */}
+        {activeSection === 'reliability' && <ReliabilityTestPanel />}
 
         {/* ═══════════════ SECTION: TOOLS ═══════════════ */}
         {activeSection === 'tools' && (

@@ -124,8 +124,9 @@ def login_user(req: LoginRequest, db: Session) -> TokenResponse:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="บัญชีนี้ถูกระงับการใช้งาน",
         )
+    expire = datetime.now(timezone.utc) + timedelta(hours=settings.JWT_EXPIRE_HOURS)
     token = create_access_token(user)
-    return TokenResponse(access_token=token, user=UserOut.model_validate(user))
+    return TokenResponse(access_token=token, expires_at=expire, user=UserOut.model_validate(user))
 
 
 # ── User Management (IT Admin) ───────────────────────────────────────────

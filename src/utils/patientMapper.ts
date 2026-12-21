@@ -69,7 +69,8 @@ export function riskToTriageLevel(risk: string): Patient['triageLevel'] {
 }
 
 export function mapBackendToPatient(bp: BackendPatient): Patient {
-  const gcs = bp.gcs ?? 15;
+  // Preserve null when HOSxP has no GCS recorded (do NOT fabricate GCS=15)
+  const gcs: number | null = bp.gcs != null ? bp.gcs : null;
   const tStatus = bp.treatment_status;
   const assessedAvpu = (bp.assessed_avpu || tStatus?.assessed_avpu || null) as AVPULevel | null;
   const rawStatus = (bp.avpu_status || tStatus?.avpu_status || null) as string | null;
@@ -96,7 +97,7 @@ export function mapBackendToPatient(bp: BackendPatient): Patient {
     diastolicBP: bp.dbp ?? null,
     heartRate: bp.heart_rate ?? null,
     gcs,
-    avpu: assessedAvpu || (gcs === 15 ? 'A' : gcsToAVPU(gcs)),
+    avpu: assessedAvpu || (gcs === 15 ? 'A' : gcs != null ? gcsToAVPU(gcs) : 'A'),
     avpuStatus,
     isAvpuConfirmed,
   };

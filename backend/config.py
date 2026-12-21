@@ -11,11 +11,11 @@ class Settings(BaseSettings):
     DB_MIN_CONNECTIONS: int = 1
     DB_MAX_CONNECTIONS: int = 10
 
-    # ── Dashboard DB (separate database for treatment status & archive) ──
+    # ── Dashboard DB (inside Docker MySQL container — isolated from HOSxP) ──
     DASHBOARD_DB_HOST: str = "127.0.0.1"
-    DASHBOARD_DB_PORT: int = 3306
-    DASHBOARD_DB_USER: str = "root"
-    DASHBOARD_DB_PASSWORD: str = "12345678"
+    DASHBOARD_DB_PORT: int = 3307
+    DASHBOARD_DB_USER: str = "rtsas"
+    DASHBOARD_DB_PASSWORD: str = "rtsas"
     DASHBOARD_DB_NAME: str = "rtsas_dashboard"
     DASHBOARD_DB_MIN_CONNECTIONS: int = 1
     DASHBOARD_DB_MAX_CONNECTIONS: int = 5
@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     # If False (default): only queries CURDATE(). If no patients today, returns empty list (clean state).
     # If True: falls back to latest past date in DB if today has no records.
     ENABLE_DATE_FALLBACK: bool = False
+
+    # ── Research Verification Logging (REQ-03) ──
+    # When True, initial baseline sync also records individual 5-element evaluation logs per patient.
+    LOG_INITIAL_BASELINE_PER_PATIENT: bool = False
 
     model_config = SettingsConfigDict(env_file=(".env", "backend/.env"), env_file_encoding="utf-8", extra="ignore")
 

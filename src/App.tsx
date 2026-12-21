@@ -2,6 +2,8 @@ import { useEffect, useState, useCallback } from 'react';
 import { useRTSASStore, isTreatmentTimelineEvent, isHistoricalPatient, requiresInitialAvpuO2Gate } from './store/useRTSASStore';
 import { useAssessmentReminders, useGlobalCountdownTicker } from './hooks/useTimers';
 import { usePatientData, useWebSocketAlerts } from './hooks/useBackend';
+import { useSessionTimeout } from './hooks/useSessionTimeout';
+import { authFetch } from './utils/authSession';
 import { maskHN } from './utils/hnMask';
 // Layout & Navigation
 import { Header, Sidebar, StatusBar } from './components/layout';
@@ -214,32 +216,26 @@ function WorkflowPanel() {
       <CountdownBanner />
 
       {/* Tabs */}
-      <div className="flex border-b border-border-default flex-shrink-0">
+      <div className="workflow-tabs-bar">
         <button
+          type="button"
           id="tab-checklist"
           onClick={() => setActiveTab('checklist')}
-          className={`flex-1 py-2.5 text-[11px] font-semibold cursor-pointer transition-all relative border-b-2 ${
-            ui.activeTab === 'checklist'
-              ? 'text-brand-primary border-brand-primary'
-              : 'text-text-muted hover:text-text-secondary border-transparent'
-          }`}
-          style={{ background: 'transparent', borderTop: 'none', borderLeft: 'none', borderRight: 'none', fontFamily: 'inherit' }}
+          className={`workflow-tab-btn ${ui.activeTab === 'checklist' ? 'workflow-tab-btn--active' : ''}`}
+          aria-pressed={ui.activeTab === 'checklist'}
         >
           ☑ Checklist
         </button>
         <button
+          type="button"
           id="tab-timeline"
           onClick={() => setActiveTab('timeline')}
-          className={`flex-1 py-2.5 text-[11px] font-semibold cursor-pointer transition-all relative border-b-2 ${
-            ui.activeTab === 'timeline'
-              ? 'text-brand-primary border-brand-primary'
-              : 'text-text-muted hover:text-text-secondary border-transparent'
-          }`}
-          style={{ background: 'transparent', borderTop: 'none', borderLeft: 'none', borderRight: 'none', fontFamily: 'inherit' }}
+          className={`workflow-tab-btn ${ui.activeTab === 'timeline' ? 'workflow-tab-btn--active' : ''}`}
+          aria-pressed={ui.activeTab === 'timeline'}
         >
           📅 Timeline
           {treatmentCount > 0 && (
-            <span className="ml-1.5 inline-flex items-center justify-center px-1.5 h-4 rounded-full text-[9px] font-bold bg-blue-100 text-blue-700">
+            <span className="workflow-tab-badge">
               {treatmentCount}
             </span>
           )}
@@ -325,10 +321,8 @@ export default function App() {
     if (isAuthenticated) return;
     const token = localStorage.getItem('rtsas_token');
     if (!token) return;
-    // Verify token with backend
-    fetch(`${API_BASE}/auth/me`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    // Verify token with backend (authFetch handles 401 expiry automatically)
+    authFetch(`${API_BASE}/auth/me`)
       .then((r) => (r.ok ? r.json() : Promise.reject()))
       .then((user) => {
         setAuthUser(
@@ -342,6 +336,18 @@ export default function App() {
       })
       .catch(() => localStorage.removeItem('rtsas_token'));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // REQ-01: Auto Logout every 8 hours (1 shift) + Multi-Tab Logout Sync
+  useSessionTimeout({
+    onSessionExpired: (reason) => {
+      if (currentView === 'admin' || currentView === 'treated_dashboard') {
+        navigate('dashboard');
+      }
+      if (reason === 'shift_expired') {
+        useRTSASStore.getState().openModal('auth', { defaultMode: 'login' });
+      }
+    },
+  });
 
   // Wire up assessment reminder auto-triggering
   useAssessmentReminders();
@@ -412,19 +418,22 @@ export default function App() {
             {selectedPatient && isHistorical && (
               <div
                 id="historical-patient-banner"
-                className="flex items-center justify-between px-4 py-2 bg-amber-50 border-b border-amber-200 text-amber-900 flex-shrink-0"
-                style={{ zIndex: 15 }}
+                className="flex items-center justify-between flex-wrap gap-3 bg-amber-50 border-b border-amber-200 text-amber-900 flex-shrink-0"
+                style={{ zIndex: 15, padding: '12px 20px' }}
               >
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="font-bold px-2 py-0.5 rounded bg-amber-200 text-amber-900 border border-amber-300">
+                <div className="flex items-center flex-wrap gap-3" style={{ fontSize: '15px' }}>
+                  <span
+                    className="font-bold rounded-md bg-amber-200 text-amber-900 border border-amber-300"
+                    style={{ padding: '5px 12px', fontSize: '15px' }}
+                  >
                     🔒 แฟ้มประวัติการรักษาย้อนหลัง (โหมดอ่านอย่างเดียว)
                   </span>
-                  <span className="text-[11px] text-amber-900">
+                  <span className="text-amber-900" style={{ fontSize: '15px' }}>
                     <strong>{maskHN(selectedPatient.hn).replace(/^HN\*{4}/, 'HN******')}</strong> | เวลามาถึง ER: {new Date(selectedPatient.arrivalTime).toLocaleString('th-TH')}
                     {currentData?.treatmentCompleted && ' | ✅ สิ้นสุดการรักษาแล้ว'}
                     {currentData?.sepsisRuledOut && ' | 🟢 แพทย์ Rule Out Sepsis'}
                   </span>
-                  <span className="text-[10px] text-amber-700">
+                  <span className="text-amber-700" style={{ fontSize: '13px' }}>
                     (ล็อคการแก้ไขเพื่อรักษาความถูกต้องของข้อมูลตามกฎหมายเวชระเบียน)
                   </span>
                 </div>
@@ -432,7 +441,8 @@ export default function App() {
                   type="button"
                   id="btn-back-to-treated-dashboard"
                   onClick={() => navigate('treated_dashboard')}
-                  className="text-xs font-semibold px-3 py-1 bg-white border border-amber-300 hover:bg-amber-100 rounded-lg text-amber-900 flex items-center gap-1 cursor-pointer transition-colors shadow-xs"
+                  className="font-semibold bg-white border border-amber-300 hover:bg-amber-100 rounded-lg text-amber-900 flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs whitespace-nowrap"
+                  style={{ padding: '7px 14px', fontSize: '14px' }}
                 >
                   <span>←</span> กลับหน้ารายงานผู้ป่วยที่รักษาแล้ว
                 </button>

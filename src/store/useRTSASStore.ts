@@ -28,6 +28,7 @@ import type {
 import { gcsToAVPU, calculateMAP } from '../types';
 import {
   calculateNEWS,
+  formatNewsBreakdownSummary,
   generateAssessmentSchedule,
   createNextAssessmentEntry,
   generateId,
@@ -114,11 +115,12 @@ export function isTreatmentTimelineEvent(event: TimelineEvent): boolean {
     return false;
   }
 
-  // 4. System Background Process / Schedule / Timer internals
+  // 4. System Background Process / Schedule / Timer internals / Legacy edit-detail audit lines
   if (
     text.includes('Assessment schedule generated') ||
     text.includes('countdown started') ||
-    text.includes('timer EXPIRED')
+    text.includes('timer EXPIRED') ||
+    text.startsWith('✏️ แก้ไขรายละเอียด')
   ) {
     return false;
   }
@@ -152,8 +154,24 @@ export function ensureInitialTimelineEvents(
     (e) => (e.actionText || '').startsWith('🧮') || (e.actionText || '').includes('คำนวณ NEWS')
   );
 
+  const breakdownSummary = formatNewsBreakdownSummary(patient.latestNewsResult);
+
   if (hasVisit && hasNews) {
-    return existingEvents;
+    if (!breakdownSummary) return existingEvents;
+    // Enrich any existing bare "🧮 ระบบคำนวณ NEWS Score = X" event with parameter breakdown
+    let enriched = false;
+    const updated = existingEvents.map((e) => {
+      const t = (e.actionText || '').trim();
+      if (
+        (t.startsWith('🧮') || t.includes('คำนวณ NEWS Score')) &&
+        !t.includes('(')
+      ) {
+        enriched = true;
+        return { ...e, actionText: `${t} ${breakdownSummary}` };
+      }
+      return e;
+    });
+    return enriched ? updated : existingEvents;
   }
 
   const eventsToAdd: TimelineEvent[] = [];
@@ -185,7 +203,7 @@ export function ensureInitialTimelineEvents(
     eventsToAdd.push({
       id: `news_${patient.id || patient.hn}`,
       timestamp: calcIso,
-      actionText: `🧮 ระบบคำนวณ NEWS Score = ${score}`,
+      actionText: `🧮 ระบบคำนวณ NEWS Score = ${score}${breakdownSummary ? ` ${breakdownSummary}` : ''}`,
       color: score >= 5 ? 'red' : score >= 1 ? 'orange' : 'green',
       actor: 'ระบบ RTSAS',
     });
@@ -552,6 +570,8 @@ export interface RTSASState {
     customConfirmTime?: string
   ) => void;
   updateChecklistInput: (itemId: string, inputValue: string) => void;
+  /** Edit inputValue of an already-completed checklist item (e.g. iv_fluid) while preserving completedAt and recording an Audit Trail */
+  editCompletedChecklistInput: (itemId: string, newInputValue: string, editedBy: string) => void;
   skipChecklistItem: (itemId: string, actor: string) => void;
   resetChecklist: () => void;
   /** Doctor rules out sepsis — ends the protocol loop */
@@ -598,11 +618,13 @@ export interface RTSASState {
   dismissNextAlert: () => void;
   syncServerTreatmentStatus: (status: TreatmentStatus) => void;
   clearTreatedPatients: (hns?: string[]) => void;
+  /** Clears all previous-day active patients and working state at midnight (00:00), preserving historical archive views */
+  resetForNewDay: (dateStr?: string) => void;
 
   // --- Auth Actions ---
   /** Called by LoginPage after successful POST /auth/login */
   setAuthUser: (user: AuthUser, token: string) => void;
-  logoutUser: () => void;
+  logoutUser: (reason?: 'manual' | 'shift_expired' | 'token_expired' | 'sync_other_tab') => void;
   revealHN: () => void;
   hideHN: () => void;
 
@@ -671,46 +693,103 @@ export const useRTSASStore = create<RTSASState>()(
       // ===========================================================================
 
       setPatients: (patients) => set((state) => {
-        const incomingKeys = new Set<string>();
-        for (const p of patients) {
-          if (p.id) incomingKeys.add(p.id);
-          if (p.hn) incomingKeys.add(p.hn);
+        // Merge incoming server patients with locally confirmed AVPU / O2 assessments
+        // so 10-second HOSxP polling never overwrites a nurse's in-flight or just-saved assessment with 'unassessed'.
+        const prevByKey = new Map<string, Patient>();
+        for (const prevP of state.patients) {
+          if (prevP.id) prevByKey.set(prevP.id, prevP);
+          if (prevP.hn) prevByKey.set(prevP.hn, prevP);
         }
 
-        // Retain previous-day patients who are still actively under treatment (not completed / ruled out / archived)
-        const retainedActive = state.patients.filter((prevP) => {
-          const alreadyPresent =
-            (prevP.id && incomingKeys.has(prevP.id)) ||
-            (prevP.hn && incomingKeys.has(prevP.hn));
-          if (alreadyPresent) return false;
+        const reconciledIncoming = patients.map((incoming) => {
+          const prevP = prevByKey.get(incoming.id) || prevByKey.get(incoming.hn);
+          if (!prevP) return incoming;
 
-          const pData = state.patientData[prevP.id] || (prevP.hn ? state.patientData[prevP.hn] : undefined);
-          const isFinished = Boolean(
-            pData?.treatmentCompleted ||
-            pData?.sepsisRuledOut ||
-            pData?.isHistoricalArchive ||
-            prevP.treatmentStatus?.treatment_completed ||
-            prevP.treatmentStatus?.sepsis_ruled_out
+          const prevAvpuConfirmed = Boolean(
+            prevP.assessedAvpu ||
+            prevP.treatmentStatus?.assessed_avpu ||
+            (prevP.latestVitals.isAvpuConfirmed && prevP.latestVitals.gcs !== 15)
           );
-          if (isFinished) return false;
+          const incomingAvpuUnassessed =
+            !incoming.assessedAvpu &&
+            !incoming.treatmentStatus?.assessed_avpu &&
+            (incoming.avpuStatus === 'pending_assessment' || incoming.latestVitals.isAvpuConfirmed === false);
 
-          const activeInStore = isPatientActivelyTreated(pData);
-          const activeOnServer = Boolean(
-            prevP.treatmentStatus &&
-            !prevP.treatmentStatus.treatment_completed &&
-            !prevP.treatmentStatus.sepsis_ruled_out &&
-            (prevP.treatmentStatus.acknowledged || prevP.treatmentStatus.doctor_confirmed)
-          );
-          return activeInStore || activeOnServer;
+          const prevO2Assessed = prevP.latestVitals.oxygenSupplementation !== 'unassessed';
+          const incomingO2Unassessed = incoming.latestVitals.oxygenSupplementation === 'unassessed';
+
+          const preserveAvpu = prevAvpuConfirmed && incomingAvpuUnassessed;
+          const preserveO2 = prevO2Assessed && incomingO2Unassessed;
+
+          if (!preserveAvpu && !preserveO2) return incoming;
+
+          const mergedAvpu = preserveAvpu
+            ? (prevP.assessedAvpu || prevP.treatmentStatus?.assessed_avpu || prevP.latestVitals.avpu)
+            : incoming.latestVitals.avpu;
+          const mergedO2: OxygenStatus = preserveO2
+            ? prevP.latestVitals.oxygenSupplementation
+            : incoming.latestVitals.oxygenSupplementation;
+
+          const mergedVitals: VitalSigns = {
+            ...incoming.latestVitals,
+            avpu: mergedAvpu,
+            avpuStatus: preserveAvpu ? 'confirmed' : incoming.latestVitals.avpuStatus,
+            isAvpuConfirmed: preserveAvpu ? true : incoming.latestVitals.isAvpuConfirmed,
+            oxygenSupplementation: mergedO2,
+          };
+          const mergedNews = calculateNEWS(mergedVitals);
+
+          return {
+            ...incoming,
+            latestVitals: mergedVitals,
+            latestNewsScore: mergedNews.totalScore,
+            latestNewsResult: mergedNews,
+            currentRiskLevel: mergedNews.riskLevel,
+            hasSepsisAlert: mergedNews.totalScore >= 5,
+            avpuStatus: preserveAvpu ? 'confirmed' : incoming.avpuStatus,
+            assessedAvpu: preserveAvpu ? mergedAvpu : incoming.assessedAvpu,
+            treatmentStatus: {
+              ...(incoming.treatmentStatus || { hn: incoming.hn }),
+              ...(preserveAvpu ? { avpu_status: 'confirmed', assessed_avpu: mergedAvpu } : {}),
+              ...(preserveO2 ? { supplemental_oxygen: mergedO2 } : {}),
+            } as TreatmentStatus,
+          };
         });
 
-        const mergedPatients = retainedActive.length > 0 ? [...patients, ...retainedActive] : patients;
-        const updatedSelected = state.selectedPatient
-          ? mergedPatients.find((p) => p.id === state.selectedPatient?.id || p.hn === state.selectedPatient?.hn) || state.selectedPatient
-          : null;
+        // Strict day-by-day patient list: reflect ONLY today's ER visits returned by backend
+        // (previous-day patients are cleared at midnight 00:00; historical records live in Treated Dashboard archive)
+        const mergedPatients = reconciledIncoming;
+
+        // Pause overwriting selectedPatient while the nurse has the AVPU/O2 modal open
+        const isAssessingAvpu = state.ui.modal.activeModal === 'avpu_assessment';
+        let updatedSelected: Patient | null = null;
+        if (state.selectedPatient) {
+          const matchedInToday = mergedPatients.find(
+            (p) => p.id === state.selectedPatient?.id || p.hn === state.selectedPatient?.hn
+          );
+          if (matchedInToday) {
+            updatedSelected = isAssessingAvpu ? state.selectedPatient : matchedInToday;
+          } else {
+            // Keep selectedPatient only if viewing an explicitly opened historical archive record
+            const selData =
+              state.patientData[state.selectedPatient.id] ||
+              (state.selectedPatient.hn ? state.patientData[state.selectedPatient.hn] : undefined);
+            updatedSelected = selData?.isHistoricalArchive ? state.selectedPatient : null;
+          }
+        }
+
+        const selectionCleared = Boolean(state.selectedPatient && !updatedSelected);
         return {
           patients: mergedPatients,
           selectedPatient: updatedSelected,
+          ...(selectionCleared
+            ? {
+                ui: {
+                  ...state.ui,
+                  selectedPatientId: null,
+                },
+              }
+            : {}),
         };
       }),
 
@@ -1204,15 +1283,13 @@ export const useRTSASStore = create<RTSASState>()(
                 currentRiskLevel: newsResult.riskLevel,
                 avpuStatus: 'confirmed',
                 assessedAvpu: avpu,
-                treatmentStatus: p.treatmentStatus
-                  ? {
-                    ...p.treatmentStatus,
-                    avpu_status: 'confirmed',
-                    assessed_avpu: avpu,
-                    avpu_assessed_at: nowIso,
-                    ...(supplementalOxygen !== undefined ? { supplemental_oxygen: targetO2 } : {}),
-                  }
-                  : p.treatmentStatus,
+                treatmentStatus: {
+                  ...(p.treatmentStatus || { hn: p.hn }),
+                  avpu_status: 'confirmed',
+                  assessed_avpu: avpu,
+                  avpu_assessed_at: nowIso,
+                  ...(supplementalOxygen !== undefined ? { supplemental_oxygen: targetO2 } : {}),
+                } as TreatmentStatus,
                 hasSepsisAlert: newsResult.totalScore >= 5,
               }
               : p
@@ -1227,15 +1304,13 @@ export const useRTSASStore = create<RTSASState>()(
                 currentRiskLevel: newsResult.riskLevel,
                 avpuStatus: 'confirmed',
                 assessedAvpu: avpu,
-                treatmentStatus: state.selectedPatient.treatmentStatus
-                  ? {
-                    ...state.selectedPatient.treatmentStatus,
-                    avpu_status: 'confirmed',
-                    assessed_avpu: avpu,
-                    avpu_assessed_at: nowIso,
-                    ...(supplementalOxygen !== undefined ? { supplemental_oxygen: targetO2 } : {}),
-                  }
-                  : state.selectedPatient.treatmentStatus,
+                treatmentStatus: {
+                  ...(state.selectedPatient.treatmentStatus || { hn: state.selectedPatient.hn }),
+                  avpu_status: 'confirmed',
+                  assessed_avpu: avpu,
+                  avpu_assessed_at: nowIso,
+                  ...(supplementalOxygen !== undefined ? { supplemental_oxygen: targetO2 } : {}),
+                } as TreatmentStatus,
                 hasSepsisAlert: newsResult.totalScore >= 5,
               }
               : state.selectedPatient,
@@ -1246,8 +1321,9 @@ export const useRTSASStore = create<RTSASState>()(
           supplementalOxygen !== undefined
             ? `, ออกซิเจน: ${supplementalOxygen ? 'ได้รับออกซิเจนเสริม (+2)' : 'ไม่ได้รับออกซิเจนเสริม (0)'}`
             : '';
+        const gcsSuffix = patient.latestVitals.gcs != null ? ` (GCS ${patient.latestVitals.gcs})` : '';
         get().addTimelineEvent(
-          `🧠 ประเมินระดับความรู้สึกตัว AVPU: ${avpu} (GCS ${patient.latestVitals.gcs})${o2Suffix} — NEWS: ${newsResult.totalScore} คะแนน`,
+          `🧠 ประเมินระดับความรู้สึกตัว AVPU: ${avpu}${gcsSuffix}${o2Suffix} — NEWS: ${newsResult.totalScore} คะแนน`,
           newsResult.totalScore >= 5 || isAbnormal ? 'red' : 'green',
           'พยาบาลวิชาชีพ',
           {
@@ -1285,6 +1361,7 @@ export const useRTSASStore = create<RTSASState>()(
           }
         }
 
+        // Single atomic API call: POST /api/treatment-status/avpu persists both AVPU and supplemental_oxygen together
         try {
           await fetch('/api/treatment-status/avpu', {
             method: 'POST',
@@ -1297,17 +1374,6 @@ export const useRTSASStore = create<RTSASState>()(
               ...(supplementalOxygen !== undefined ? { supplemental_oxygen: supplementalOxygen } : {}),
             }),
           });
-          if (supplementalOxygen !== undefined) {
-            await fetch('/api/treatment-status/oxygen', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                hn: patient.hn,
-                supplemental_oxygen: supplementalOxygen,
-                vn: patient.vn,
-              }),
-            });
-          }
         } catch (e) {
           console.error('[RTSAS] Failed to sync AVPU assessment to backend:', e);
         }
@@ -1337,12 +1403,10 @@ export const useRTSASStore = create<RTSASState>()(
                 latestNewsScore: newsResult.totalScore,
                 latestNewsResult: newsResult,
                 currentRiskLevel: newsResult.riskLevel,
-                treatmentStatus: p.treatmentStatus
-                  ? {
-                    ...p.treatmentStatus,
-                    supplemental_oxygen: targetO2,
-                  }
-                  : p.treatmentStatus,
+                treatmentStatus: {
+                  ...(p.treatmentStatus || { hn: p.hn }),
+                  supplemental_oxygen: targetO2,
+                } as TreatmentStatus,
                 hasSepsisAlert: newsResult.totalScore >= 5,
               }
               : p
@@ -1355,12 +1419,10 @@ export const useRTSASStore = create<RTSASState>()(
                 latestNewsScore: newsResult.totalScore,
                 latestNewsResult: newsResult,
                 currentRiskLevel: newsResult.riskLevel,
-                treatmentStatus: state.selectedPatient.treatmentStatus
-                  ? {
-                    ...state.selectedPatient.treatmentStatus,
-                    supplemental_oxygen: targetO2,
-                  }
-                  : state.selectedPatient.treatmentStatus,
+                treatmentStatus: {
+                  ...(state.selectedPatient.treatmentStatus || { hn: state.selectedPatient.hn }),
+                  supplemental_oxygen: targetO2,
+                } as TreatmentStatus,
                 hasSepsisAlert: newsResult.totalScore >= 5,
               }
               : state.selectedPatient,
@@ -1508,15 +1570,25 @@ export const useRTSASStore = create<RTSASState>()(
           get().generateSchedule(confirmTime);
         }
 
-        // Sync checklist state centrally to MySQL backend
+        // Sync checklist item & live timeline centrally to MySQL backend (REQ-02: item-level merge)
         if (typeof window !== 'undefined') {
           const activePt = get().selectedPatient;
           if (activePt && activePt.hn) {
-            fetch('/api/treatment-status/checklist', {
-              method: 'POST',
+            fetch('/api/treatment-status/checklist-item', {
+              method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ hn: activePt.hn, checklist_json: JSON.stringify(get().checklist) }),
-            }).catch((err) => console.warn('[RTSAS] Failed to sync checklist to backend:', err));
+              body: JSON.stringify({
+                hn: activePt.hn,
+                vn: activePt.vn || null,
+                item_id: itemId,
+                status: 'completed',
+                completed_at: completedItem?.completedAt || now,
+                completed_by: completedItem?.completedBy || completedBy,
+                input_value: inputValue ?? completedItem?.inputValue ?? null,
+                fallback_checklist_json: JSON.stringify(get().checklist),
+                timeline_json: JSON.stringify(get().timeline),
+              }),
+            }).catch((err) => console.warn('[RTSAS] Failed to patch checklist item to backend:', err));
           }
         }
       },
@@ -1587,15 +1659,24 @@ export const useRTSASStore = create<RTSASState>()(
           });
         }
 
-        // Sync checklist state centrally to MySQL backend
+        // Sync skipped checklist item & live timeline centrally to MySQL backend (REQ-02)
         if (typeof window !== 'undefined') {
           const activePt = get().selectedPatient;
           if (activePt && activePt.hn) {
-            fetch('/api/treatment-status/checklist', {
-              method: 'POST',
+            fetch('/api/treatment-status/checklist-item', {
+              method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ hn: activePt.hn, checklist_json: JSON.stringify(get().checklist) }),
-            }).catch((err) => console.warn('[RTSAS] Failed to sync checklist to backend:', err));
+              body: JSON.stringify({
+                hn: activePt.hn,
+                vn: activePt.vn || null,
+                item_id: itemId,
+                status: 'skipped',
+                completed_at: skippedItem?.completedAt || now,
+                completed_by: actor,
+                fallback_checklist_json: JSON.stringify(get().checklist),
+                timeline_json: JSON.stringify(get().timeline),
+              }),
+            }).catch((err) => console.warn('[RTSAS] Failed to patch skipped checklist item to backend:', err));
           }
         }
       },
@@ -1625,6 +1706,114 @@ export const useRTSASStore = create<RTSASState>()(
             } : state.patientData
           };
         });
+      },
+
+      editCompletedChecklistInput: (itemId, newInputValue, editedBy) => {
+        const curState = get();
+        const activePt = curState.selectedPatient;
+        if (!activePt) return;
+        if (isHistoricalPatient(activePt, curState.patientData)) {
+          console.warn('[RTSAS] Blocked editing completed checklist input on historical patient');
+          return;
+        }
+        const curPData = curState.patientData[activePt.id];
+        if (curPData?.treatmentCompleted || curPData?.sepsisRuledOut) {
+          return;
+        }
+
+        const trimmed = newInputValue.trim();
+        if (!trimmed) return;
+
+        let targetItem: ChecklistItem | undefined;
+        for (const phase of curState.checklist) {
+          const found = phase.items.find((i) => i.id === itemId);
+          if (found) {
+            targetItem = found;
+            break;
+          }
+        }
+        if (!targetItem || targetItem.status !== 'completed') return;
+
+        const oldValue = (targetItem.inputValue || '').trim();
+        if (oldValue === trimmed) return;
+
+        const targetLabel = targetItem.label;
+        const expectedPrefix = `✓ ${targetLabel}`;
+        const updatedActionText = `✓ ${targetLabel} — ${trimmed}`;
+
+        const replaceItemTimelineEntry = (events: TimelineEvent[] = []): TimelineEvent[] =>
+          events.map((ev) => {
+            const text = (ev.actionText || '').trim();
+            if (text === expectedPrefix || text.startsWith(`${expectedPrefix} —`)) {
+              return { ...ev, actionText: updatedActionText };
+            }
+            return ev;
+          });
+
+        set((state) => {
+          // Strictly preserve completedAt, completedBy, status — only update inputValue
+          const newChecklist = state.checklist.map((phase) => ({
+            ...phase,
+            items: phase.items.map((item) =>
+              item.id === itemId ? { ...item, inputValue: trimmed } : item
+            ),
+          }));
+
+          // Update the existing Timeline entry in-place (do NOT append a separate edit line)
+          const newTimeline = replaceItemTimelineEntry(state.timeline);
+          const existingPData = state.selectedPatient ? state.patientData[state.selectedPatient.id] : undefined;
+          const updatedPDataTimeline = existingPData?.timeline
+            ? replaceItemTimelineEntry(existingPData.timeline)
+            : newTimeline;
+
+          return {
+            checklist: newChecklist,
+            timeline: newTimeline,
+            patientData: state.selectedPatient ? {
+              ...state.patientData,
+              [state.selectedPatient.id]: {
+                ...(existingPData || {}),
+                checklist: newChecklist,
+                timeline: updatedPDataTimeline,
+              },
+            } : state.patientData,
+          };
+        });
+
+        const hn = activePt.hn || '';
+        const cleanHn = hn.toUpperCase().startsWith('HN') ? hn.slice(2).trim() : hn;
+        logClientEvent({
+          level: 'Note',
+          component: 'Clinical_Treatment',
+          message: `แก้ไขรายละเอียด ${targetItem.label}: ผู้ป่วย HN ${cleanHn || '-'} ("${oldValue}" ➔ "${trimmed}") โดย ${editedBy}`,
+          details: {
+            event: 'checklist_item_edited',
+            hn: hn || undefined,
+            vn: activePt.vn || undefined,
+            checklist_item_id: itemId,
+            checklist_item: targetItem.label,
+            old_value: oldValue,
+            new_value: trimmed,
+            actor: editedBy,
+          },
+        });
+
+        // Sync updated checklist item & timeline centrally to MySQL backend (REQ-02)
+        if (typeof window !== 'undefined' && activePt.hn) {
+          fetch('/api/treatment-status/checklist-item', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              hn: activePt.hn,
+              vn: activePt.vn || null,
+              item_id: itemId,
+              status: 'completed',
+              input_value: trimmed,
+              fallback_checklist_json: JSON.stringify(get().checklist),
+              timeline_json: JSON.stringify(get().timeline),
+            }),
+          }).catch((err) => console.warn('[RTSAS] Failed to sync edited checklist item to backend:', err));
+        }
       },
 
       resetChecklist: () => {
@@ -1972,7 +2161,7 @@ export const useRTSASStore = create<RTSASState>()(
           }
           const isSkipped = cleanAction.startsWith('⏭ ข้าม');
           const stepLabel = isSkipped ? `ขั้นตอนที่ ${index + 1} (ข้าม)` : `ขั้นตอนที่ ${index + 1}`;
-          return `[${time}] ${stepLabel}: ${cleanAction} [ผู้ปฏิบัติ: ]`;
+          return `[${time}] ${stepLabel}: ${cleanAction}`;
         });
 
         const footer = '\n' + separator + `รวมดำเนินการทั้งหมด: ${treatmentEvents.length} ขั้นตอน`;
@@ -2400,6 +2589,22 @@ export const useRTSASStore = create<RTSASState>()(
         if (patientId) {
           get().updatePatientVitals(patientId, vitals);
         }
+
+        // REQ-02: Sync Phase 4 assessment schedule & live timeline centrally so other devices update immediately
+        if (typeof window !== 'undefined' && activePt?.hn) {
+          const latestSchedule = get().assessmentSchedule;
+          const latestTimeline = get().timeline;
+          fetch('/api/treatment-status/assessment', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              hn: activePt.hn,
+              vn: activePt.vn || null,
+              assessment_schedule_json: latestSchedule ? JSON.stringify(latestSchedule) : null,
+              timeline_json: JSON.stringify(latestTimeline),
+            }),
+          }).catch((err) => console.warn('[RTSAS] Failed to sync Phase 4 assessment to backend:', err));
+        }
       },
 
       triggerReminder: (entryId) => {
@@ -2507,6 +2712,22 @@ export const useRTSASStore = create<RTSASState>()(
             actor: actorName,
           },
         });
+
+        // REQ-02: Sync snoozed assessment schedule & timeline to other devices
+        if (typeof window !== 'undefined' && activePt?.hn) {
+          const latestSchedule = get().assessmentSchedule;
+          const latestTimeline = get().timeline;
+          fetch('/api/treatment-status/assessment', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              hn: activePt.hn,
+              vn: activePt.vn || null,
+              assessment_schedule_json: latestSchedule ? JSON.stringify(latestSchedule) : null,
+              timeline_json: JSON.stringify(latestTimeline),
+            }),
+          }).catch((err) => console.warn('[RTSAS] Failed to sync snoozed schedule to backend:', err));
+        }
       },
 
       // ===========================================================================
@@ -2738,8 +2959,18 @@ export const useRTSASStore = create<RTSASState>()(
             };
           }
 
-          // Auto-generate or restore assessment schedule when confirmed
+          // Auto-generate or restore assessment schedule from server (REQ-02 multi-device sync)
           let updatedSchedule = existingData.assessmentSchedule;
+          if (status.assessment_schedule_json) {
+            try {
+              const parsedSched = JSON.parse(status.assessment_schedule_json);
+              if (parsedSched && Array.isArray(parsedSched.entries)) {
+                updatedSchedule = parsedSched;
+              }
+            } catch (e) {
+              console.warn('[RTSAS] Failed to parse assessment_schedule_json in syncServerTreatmentStatus:', e);
+            }
+          }
           const confirmTime = status.countdown_started_at || (status.doctor_confirmed ? (status.acknowledged_at || new Date().toISOString()) : null);
           if (confirmTime && !updatedSchedule && !status.sepsis_ruled_out) {
             updatedSchedule = {
@@ -2750,14 +2981,37 @@ export const useRTSASStore = create<RTSASState>()(
             };
           }
 
+          // REQ-02: Merge live timeline from server by event id so concurrent devices see updates immediately
+          let updatedTimeline = isCurrentlySelected ? state.timeline : (existingData.timeline || []);
+          if (status.timeline_json) {
+            try {
+              const parsedTl = JSON.parse(status.timeline_json);
+              if (Array.isArray(parsedTl) && parsedTl.length > 0) {
+                const byId = new Map<string, TimelineEvent>();
+                for (const ev of updatedTimeline) {
+                  byId.set(ev.id || `${ev.timestamp}_${ev.actionText}`, ev);
+                }
+                for (const ev of parsedTl as TimelineEvent[]) {
+                  byId.set(ev.id || `${ev.timestamp}_${ev.actionText}`, ev);
+                }
+                updatedTimeline = Array.from(byId.values()).sort(
+                  (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+                );
+              }
+            } catch (e) {
+              console.warn('[RTSAS] Failed to parse timeline_json in syncServerTreatmentStatus:', e);
+            }
+          }
+
           const isFinishedOrAcknowledged = status.acknowledged || status.treatment_completed || status.sepsis_ruled_out;
+          const isSingleParamDismissed = Boolean(status.single_param_dismissed);
 
           // Remove from pending alerts if acknowledged or finished
           const updatedPendingAlerts = isFinishedOrAcknowledged
             ? state.pendingAlerts.filter((a) => a.hn !== hn)
             : state.pendingAlerts;
 
-          // Dismiss alert modal if currently showing for this patient
+          // Dismiss alert / single_param / reminder modal if handled on another device
           let updatedModal = state.ui.modal;
           if (
             isFinishedOrAcknowledged &&
@@ -2765,11 +3019,27 @@ export const useRTSASStore = create<RTSASState>()(
             (state.ui.modal.modalData?.hn === hn || state.ui.modal.modalData?.patientName === hn)
           ) {
             updatedModal = { activeModal: null, modalData: null };
+          } else if (
+            (isSingleParamDismissed || isFinishedOrAcknowledged) &&
+            state.ui.modal.activeModal === 'single_param_alert' &&
+            (state.ui.modal.modalData?.hn === hn || state.ui.modal.modalData?.patientName === hn)
+          ) {
+            updatedModal = { activeModal: null, modalData: null };
+          } else if (
+            isCurrentlySelected &&
+            state.ui.modal.activeModal === 'reminder' &&
+            state.ui.modal.modalData?.entryId &&
+            updatedSchedule?.entries?.some(
+              (e) => e.id === state.ui.modal.modalData?.entryId && (e.isCompleted || e.isCanceled)
+            )
+          ) {
+            updatedModal = { activeModal: null, modalData: null };
           }
 
           const updatedPatientData = {
             ...existingData,
             checklist: updatedChecklist,
+            timeline: updatedTimeline,
             countdownTimer: updatedTimer,
             assessmentSchedule: updatedSchedule,
             treatmentCompleted: status.treatment_completed ?? existingData.treatmentCompleted,
@@ -2780,8 +3050,14 @@ export const useRTSASStore = create<RTSASState>()(
           // Update patient in patients list
           const updatedPatients = state.patients.map((p) => {
             if (p.hn === hn || p.id === patientId) {
-              const newAssessedAvpu = status.assessed_avpu !== undefined ? status.assessed_avpu : p.assessedAvpu;
-              const rawAvpuStatus = status.avpu_status !== undefined ? status.avpu_status : p.avpuStatus;
+              const newAssessedAvpu =
+                status.assessed_avpu !== undefined && status.assessed_avpu !== null
+                  ? status.assessed_avpu
+                  : p.assessedAvpu;
+              const rawAvpuStatus =
+                status.avpu_status !== undefined && status.avpu_status !== null && (status.avpu_status as string) !== 'unassessed'
+                  ? status.avpu_status
+                  : p.avpuStatus;
               const isConfirmedStatus =
                 p.latestVitals.gcs === 15 ||
                 rawAvpuStatus === 'confirmed' ||
@@ -2795,7 +3071,7 @@ export const useRTSASStore = create<RTSASState>()(
                 newO2Status = 'supplemental';
               } else if (status.supplemental_oxygen === false || status.supplemental_oxygen === 'room_air') {
                 newO2Status = 'room_air';
-              } else if (status.supplemental_oxygen === 'unassessed') {
+              } else if (status.supplemental_oxygen === 'unassessed' && p.latestVitals.oxygenSupplementation === 'unassessed') {
                 newO2Status = 'unassessed';
               }
 
@@ -2842,12 +3118,18 @@ export const useRTSASStore = create<RTSASState>()(
               ...state.ui,
               modal: updatedModal,
             },
-            dismissedAlertKeys: isFinishedOrAcknowledged
-              ? { ...state.dismissedAlertKeys, [hn]: true }
-              : state.dismissedAlertKeys,
+            dismissedAlertKeys:
+              isFinishedOrAcknowledged || isSingleParamDismissed
+                ? {
+                    ...state.dismissedAlertKeys,
+                    ...(isFinishedOrAcknowledged ? { [hn]: true } : {}),
+                    ...(isSingleParamDismissed ? { [`single3_${hn}`]: true } : {}),
+                  }
+                : state.dismissedAlertKeys,
             ...(isCurrentlySelected
               ? {
                 checklist: updatedChecklist,
+                timeline: updatedTimeline,
                 countdownTimer: updatedTimer,
                 assessmentSchedule: updatedSchedule,
                 treatmentCompleted: updatedPatientData.treatmentCompleted,
@@ -2918,6 +3200,63 @@ export const useRTSASStore = create<RTSASState>()(
         });
       },
 
+      resetForNewDay: (dateStr?: string) => {
+        set((state) => {
+          // Preserve only explicitly opened historical archive records; purge all previous-day working state
+          const retainedArchiveData: Record<string, PatientData> = {};
+          for (const [key, entry] of Object.entries(state.patientData)) {
+            if (entry?.isHistoricalArchive) {
+              retainedArchiveData[key] = entry;
+            }
+          }
+
+          const sel = state.selectedPatient;
+          const selData = sel
+            ? state.patientData[sel.id] || (sel.hn ? state.patientData[sel.hn] : undefined)
+            : undefined;
+          const keepHistoricalSelection = Boolean(sel && selData?.isHistoricalArchive);
+
+          console.log(`[RTSAS] Midnight day-by-day reset executed${dateStr ? ` for ${dateStr}` : ''}.`);
+
+          return {
+            patients: [],
+            patientData: retainedArchiveData,
+            pendingAlerts: [],
+            dismissedAlertKeys: {},
+            ...(keepHistoricalSelection
+              ? {}
+              : {
+                  selectedPatient: null,
+                  checklist: createDefaultChecklist(),
+                  timeline: [],
+                  countdownTimer: {
+                    isActive: false,
+                    startedAt: null,
+                    totalDurationSeconds: 3600,
+                    remainingSeconds: 3600,
+                    isExpired: false,
+                    isWarning: false,
+                    isCritical: false,
+                  },
+                  assessmentSchedule: null,
+                  sepsisRuledOut: false,
+                  ruledOutAt: null,
+                  ruledOutBy: null,
+                  treatmentCompleted: false,
+                  treatmentCompletedAt: null,
+                  ui: {
+                    ...state.ui,
+                    selectedPatientId: null,
+                    modal:
+                      state.ui.modal.activeModal === 'auth'
+                        ? state.ui.modal
+                        : { activeModal: null, modalData: null },
+                  },
+                }),
+          };
+        });
+      },
+
       // ===========================================================================
       // AUTH ACTIONS
       // ===========================================================================
@@ -2933,21 +3272,52 @@ export const useRTSASStore = create<RTSASState>()(
         });
       },
 
-      logoutUser: () => {
+      logoutUser: (reason = 'manual') => {
         const prevUser = get().currentUser;
-        // Clear JWT from localStorage
-        localStorage.removeItem('rtsas_token');
+        // Clear JWT from localStorage (triggers cross-tab storage event on other tabs)
+        if (typeof localStorage !== 'undefined') {
+          localStorage.removeItem('rtsas_token');
+        }
         set({
           isAuthenticated: false,
           currentUser: null,
           isHNRevealed: false,
         });
-        logClientEvent({
-          level: 'Note',
-          component: 'Admin',
-          message: `ออกจากระบบ (User Logout): ${prevUser?.name || 'ผู้ใช้งาน'}`,
-          details: { event: 'user_logout', actor: prevUser?.name || 'ผู้ใช้งาน' },
-        });
+        if (reason === 'sync_other_tab') return;
+
+        const actorName = prevUser?.name || 'ผู้ใช้งาน';
+        if (reason === 'shift_expired') {
+          logClientEvent({
+            level: 'Warning',
+            component: 'Admin',
+            message: `ออกจากระบบอัตโนมัติ (ครบกำหนดรอบเวร 8 ชั่วโมง): ${actorName}`,
+            details: {
+              event: 'auto_logout_shift_expired',
+              reason: 'shift_expired',
+              actor: actorName,
+              role: prevUser?.role,
+            },
+          });
+        } else if (reason === 'token_expired') {
+          logClientEvent({
+            level: 'Warning',
+            component: 'Admin',
+            message: `ออกจากระบบอัตโนมัติ (JWT Token หมดอายุ / 401): ${actorName}`,
+            details: {
+              event: 'auto_logout_token_expired',
+              reason: 'token_expired',
+              actor: actorName,
+              role: prevUser?.role,
+            },
+          });
+        } else {
+          logClientEvent({
+            level: 'Note',
+            component: 'Admin',
+            message: `ออกจากระบบ (User Logout): ${actorName}`,
+            details: { event: 'user_logout', reason: 'manual', actor: actorName, role: prevUser?.role },
+          });
+        }
       },
 
       revealHN: () => {
@@ -3114,14 +3484,38 @@ export const useRTSASStore = create<RTSASState>()(
             state.selectedPatient = null;
           }
         }
+        const syncTimelineWithChecklist = (tl?: TimelineEvent[], cl?: ChecklistPhase[]) => {
+          if (!Array.isArray(tl)) return tl;
+          const ivItem = Array.isArray(cl)
+            ? cl.flatMap((p) => p.items || []).find((i) => i.id === 'iv_fluid' && i.status === 'completed' && i.inputValue)
+            : undefined;
+          const ivPrefix = ivItem ? `✓ ${ivItem.label}` : '';
+          return tl
+            .filter((ev) => !(ev.actionText || '').trim().startsWith('✏️ แก้ไขรายละเอียด'))
+            .map((ev) => {
+              if (!ivItem) return ev;
+              const t = (ev.actionText || '').trim();
+              if (t === ivPrefix || t.startsWith(`${ivPrefix} —`)) {
+                return { ...ev, actionText: `${ivPrefix} — ${ivItem.inputValue}` };
+              }
+              return ev;
+            });
+        };
+
         if (Array.isArray(state.checklist) && state.checklist.length > 0) {
           state.checklist = updatePhaseUnlocking(state.checklist);
+        }
+        if (Array.isArray(state.timeline)) {
+          state.timeline = syncTimelineWithChecklist(state.timeline, state.checklist) || [];
         }
         if (state.patientData && typeof state.patientData === 'object') {
           for (const key of Object.keys(state.patientData)) {
             const entry = state.patientData[key];
             if (entry && Array.isArray(entry.checklist) && entry.checklist.length > 0) {
               entry.checklist = updatePhaseUnlocking(entry.checklist);
+            }
+            if (entry && Array.isArray(entry.timeline)) {
+              entry.timeline = syncTimelineWithChecklist(entry.timeline, entry.checklist) || [];
             }
           }
         }

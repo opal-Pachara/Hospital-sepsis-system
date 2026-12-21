@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { isTreatmentTimelineEvent, useRTSASStore } from '../store/useRTSASStore';
+import { isTreatmentTimelineEvent, ensureInitialTimelineEvents, useRTSASStore } from '../store/useRTSASStore';
+import { calculateNEWS, formatNewsBreakdownSummary } from '../utils/newsCalculator';
 import { extractLogSummaryBadges } from '../utils/logHelpers';
 import type { TimelineEvent } from '../types';
 
@@ -168,11 +169,12 @@ describe('getTimelineText formatting for HIS', () => {
     expect(hisText).not.toContain('เข้าสู่ระบบ');
     expect(hisText).not.toContain('ระบบตรวจพบ NEWS');
 
-    // Verify treatment steps are numbered sequentially and have template for practitioner
-    expect(hisText).toContain('ขั้นตอนที่ 1: ✓ Triage Assessment Completed [ผู้ปฏิบัติ: ]');
-    expect(hisText).toContain('ขั้นตอนที่ 2: ✓ ER Admission Registered [ผู้ปฏิบัติ: ]');
-    expect(hisText).toContain('ขั้นตอนที่ 3: ✓ เจาะเลือดเพาะเชื้อ ครั้งที่ 1 — แขนซ้าย [ผู้ปฏิบัติ: ]');
-    expect(hisText).toContain('ขั้นตอนที่ 4 (ข้าม): ⏭ ข้าม: ยาปฏิชีวนะทางหลอดเลือดดำ ตัวที่ 2 (ถ้ามี) [ผู้ปฏิบัติ: ]');
+    // Verify treatment steps are numbered sequentially without [ผู้ปฏิบัติ: ] suffix
+    expect(hisText).toContain('ขั้นตอนที่ 1: ✓ Triage Assessment Completed');
+    expect(hisText).toContain('ขั้นตอนที่ 2: ✓ ER Admission Registered');
+    expect(hisText).toContain('ขั้นตอนที่ 3: ✓ เจาะเลือดเพาะเชื้อ ครั้งที่ 1 — แขนซ้าย');
+    expect(hisText).toContain('ขั้นตอนที่ 4 (ข้าม): ⏭ ข้าม: ยาปฏิชีวนะทางหลอดเลือดดำ ตัวที่ 2 (ถ้ามี)');
+    expect(hisText).not.toContain('ผู้ปฏิบัติ');
     expect(hisText).not.toContain('พย.สุกัญญา');
     expect(hisText).toContain('รวมดำเนินการทั้งหมด: 4 ขั้นตอน');
   });
@@ -215,7 +217,8 @@ describe('getTimelineText formatting for HIS', () => {
     );
 
     const hisText = store.getTimelineText();
-    expect(hisText).toContain('ขั้นตอนที่ 1: ✓ แพทย์ยืนยันภาวะติดเชื้อในกระแสเลือด (เวลาที่ยืนยันทางคลินิก: 14:54 น.) [ผู้ปฏิบัติ: ]');
+    expect(hisText).toContain('ขั้นตอนที่ 1: ✓ แพทย์ยืนยันภาวะติดเชื้อในกระแสเลือด (เวลาที่ยืนยันทางคลินิก: 14:54 น.)');
+    expect(hisText).not.toContain('ผู้ปฏิบัติ');
     expect(hisText).not.toContain('Somchaiomchai Jaidee');
   });
 
@@ -419,10 +422,10 @@ describe('completeAssessment vital signs parameter timeline logging', () => {
     expect(vsEvent?.actionText).toContain('GCS 15 (A)');
     expect(vsEvent?.actionText).toContain('(NEWS: 0 คะแนน)');
 
-    // Check HIS text format includes this entry
+    // Check HIS text format includes this entry and omits [ผู้ปฏิบัติ: ]
     const hisText = store.getTimelineText();
     expect(hisText).toContain('BP 120/80 mmHg, HR 80 bpm, RR 20/min, SpO2 100%, Temp 37°C, GCS 15 (A)');
-    expect(hisText).toContain('[ผู้ปฏิบัติ: ]');
+    expect(hisText).not.toContain('ผู้ปฏิบัติ');
   });
 
   it('records high risk vital signs with red event color and urgency label', () => {
@@ -573,6 +576,107 @@ describe('button action system logging & timeline integration', () => {
     expect(texts).toContain('🩸 MAP 62 mmHg');
     expect(texts).toContain('📋 คัดลอก 7 ขั้นตอน');
     expect(badges.find((b) => b.key === 'map')?.tone).toBe('red');
+  });
+
+  it('formats NEWS breakdown summary in Timeline and HIS text for high-risk and normal vitals', () => {
+    const highNews = calculateNEWS({
+      respiratoryRate: 26, // +3
+      spO2: 92, // +2
+      oxygenSupplementation: 'room_air', // 0
+      temperature: 38.5, // +1
+      systolicBP: 120, // 0
+      diastolicBP: 80,
+      heartRate: 105, // +1
+      gcs: 15,
+      avpu: 'A', // 0
+    });
+    const highSummary = formatNewsBreakdownSummary(highNews);
+    expect(highSummary).toBe('(RR 26 bpm [+3], SpO₂ 92% [+2], Temp 38.5°C [+1], HR 105 bpm [+1])');
+
+    const normalNews = calculateNEWS({
+      respiratoryRate: 18,
+      spO2: 99,
+      oxygenSupplementation: 'room_air',
+      temperature: 37.0,
+      systolicBP: 120,
+      diastolicBP: 80,
+      heartRate: 78,
+      gcs: 15,
+      avpu: 'A',
+    });
+    expect(formatNewsBreakdownSummary(normalNews)).toBe('(สัญญาณชีพอยู่ในเกณฑ์ปกติทุกพารามิเตอร์)');
+
+    const mockPatient: any = {
+      id: 'pt_news_bd',
+      hn: '000001853',
+      arrivalTime: '2026-12-10T12:14:00',
+      latestNewsScore: highNews.totalScore,
+      latestNewsResult: highNews,
+      currentRiskLevel: highNews.riskLevel,
+    };
+    const events = ensureInitialTimelineEvents(mockPatient, []);
+    const newsEvent = events.find((e) => e.id === 'news_pt_news_bd');
+    expect(newsEvent?.actionText).toBe(
+      '🧮 ระบบคำนวณ NEWS Score = 7 (RR 26 bpm [+3], SpO₂ 92% [+2], Temp 38.5°C [+1], HR 105 bpm [+1])'
+    );
+  });
+
+  it('editCompletedChecklistInput updates IV Fluid value in-place in checklist and timeline without adding an extra edit entry, and blocks historical edits', () => {
+    const store = useRTSASStore.getState();
+    const patient: any = {
+      id: 'pt_iv_edit',
+      hn: '000009999',
+      vn: '691210120000',
+      fullName: 'ผู้ป่วย ทดสอบ IV Fluid',
+      currentRiskLevel: 'high',
+      hasSepsisAlert: true,
+      latestNewsScore: 7,
+      arrivalTime: '2026-12-10T12:00:00',
+    };
+    store.setPatients([patient]);
+    store.selectPatient('pt_iv_edit');
+    store.completeChecklistItem('nurse_reassess', 'พยาบาล ER');
+    store.completeChecklistItem('initial_report', 'พยาบาล ER');
+    store.completeChecklistItem('doctor_confirm', 'แพทย์เวร');
+    store.completeChecklistItem('iv_fluid', 'พยาบาล ER', 'NSS 1000 ml V load');
+
+    const beforeState = useRTSASStore.getState();
+    const beforeItem = beforeState.checklist.flatMap((p) => p.items).find((i) => i.id === 'iv_fluid');
+    expect(beforeItem?.status).toBe('completed');
+    expect(beforeItem?.inputValue).toBe('NSS 1000 ml V load');
+    const originalCompletedAt = beforeItem?.completedAt;
+    expect(originalCompletedAt).toBeTruthy();
+    const beforeTimelineCount = beforeState.timeline.length;
+    const beforeIvEvent = beforeState.timeline.find((e) => e.actionText.includes('NSS 1000 ml V load'));
+    expect(beforeIvEvent).toBeDefined();
+
+    // Edit IV Fluid value after completion
+    store.editCompletedChecklistInput('iv_fluid', 'NSS 1000 ml IV load', 'พยาบาล ER');
+
+    const afterState = useRTSASStore.getState();
+    const afterItem = afterState.checklist.flatMap((p) => p.items).find((i) => i.id === 'iv_fluid');
+    expect(afterItem?.inputValue).toBe('NSS 1000 ml IV load');
+    expect(afterItem?.completedAt).toBe(originalCompletedAt);
+    expect(afterItem?.status).toBe('completed');
+
+    // Timeline count must NOT increase and no separate "แก้ไขรายละเอียด" entry should exist
+    expect(afterState.timeline.length).toBe(beforeTimelineCount);
+    expect(afterState.timeline.some((e) => e.actionText.includes('แก้ไขรายละเอียด'))).toBe(false);
+    expect(afterState.timeline.some((e) => e.actionText.includes('NSS 1000 ml V load'))).toBe(false);
+
+    // Existing IV Fluid timeline entry must be replaced in-place with the new value & original timestamp
+    const updatedIvEvent = afterState.timeline.find((e) => e.id === beforeIvEvent?.id);
+    expect(updatedIvEvent?.actionText).toContain('NSS 1000 ml IV load');
+    expect(updatedIvEvent?.timestamp).toBe(beforeIvEvent?.timestamp);
+
+    // Once treatment is completed (historical/read-only), editing must be blocked
+    store.completeTreatment('พยาบาล ER');
+    store.editCompletedChecklistInput('iv_fluid', 'SHOULD_NOT_APPLY', 'พยาบาล ER');
+    const lockedItem = useRTSASStore
+      .getState()
+      .checklist.flatMap((p) => p.items)
+      .find((i) => i.id === 'iv_fluid');
+    expect(lockedItem?.inputValue).toBe('NSS 1000 ml IV load');
   });
 });
 

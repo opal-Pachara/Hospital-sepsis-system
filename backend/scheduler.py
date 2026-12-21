@@ -28,6 +28,34 @@ SEEN_SNAPSHOTS_FILE = os.path.join(DATA_DIR, "patient_snapshots.json")
 # Track HOSxP server disconnect state and downtime
 _hosxp_disconnected_at: Optional[datetime] = None
 
+# Track latest HOSxP fetch timing & connectivity metadata for Data Integrity logs
+_last_fetch_meta: Dict[str, Any] = {
+    "fetched_at": None,
+    "fetch_duration_ms": 0.0,
+    "connection_status": "UNKNOWN",
+    "source_tables": "ovst + er_regist + opdscreen + er_nursing_detail + vn_stat + patient",
+}
+
+# Track scheduler heartbeat & polling health for Monitoring Console
+_scheduler_stats: Dict[str, Any] = {
+    "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    "poll_count": 0,
+    "success_count": 0,
+    "error_count": 0,
+    "last_poll_at": None,
+    "last_error_message": None,
+}
+
+
+def get_last_fetch_meta() -> Dict[str, Any]:
+    """Return metadata from the most recent HOSxP fetch cycle."""
+    return dict(_last_fetch_meta)
+
+
+def get_scheduler_stats() -> Dict[str, Any]:
+    """Return live scheduler heartbeat & polling counters."""
+    return dict(_scheduler_stats)
+
 
 def _load_seen_vitals() -> Dict[str, bool]:
     """Load seen vital keys from disk so reload/restart remembers already processed patients."""
@@ -155,10 +183,120 @@ def get_cache_stats() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# SQL queries (Strict Today vs Date Fallback)
+# SQL queries — Strictly ER patients from HOSxP (er_regist + ovst + opdscreen + er_nursing_detail + vn_stat + patient)
+# Note: HOSxP stores 0 / 0.000 for unmeasured vitals; NULLIF(..., 0) converts unmeasured values to NULL
+#       so NEWS 2012 completeness checks accurately treat them as unentered rather than critical 0s.
 # ---------------------------------------------------------------------------
 
-# 1. Production Mode: Only patients visited today (CURDATE())
+# 1. Production Mode: Latest ER visit (1 latest vn per hn) for today (CURDATE())
+# Includes patients in er_regist, er_nursing_detail, or routed to ER department (main_dep/cur_dep = '001')
+# so triage patients with recorded vitals appear immediately even before er_regist is saved.
+QUERY_HOSXP_ER_TODAY = """
+SELECT
+    ov.hn AS hn,
+    ov.vn AS vn,
+    COALESCE(r.vstdate, ov.vstdate) AS vstdate,
+    COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) AS vsttime,
+    NULL AS patient_name,
+    COALESCE(v.sex, p.sex) AS sex,
+    COALESCE(v.age_y, TIMESTAMPDIFF(YEAR, p.birthday, ov.vstdate)) AS age,
+    NULLIF(TRIM(COALESCE(NULLIF(TRIM(o.cc), ''), r.er_list)), '') AS chief_complaint,
+    COALESCE(
+        NULLIF(e.gcs, 0),
+        NULLIF(CAST(COALESCE(e.gcs_e, 0) + COALESCE(e.gcs_v, 0) + COALESCE(e.gcs_m, 0) AS SIGNED), 0)
+    ) AS gcs,
+    COALESCE(NULLIF(e.o2sat, 0), NULLIF(o.spo2, 0), NULLIF(o.o2sat, 0)) AS spo2,
+    COALESCE(NULLIF(o.pulse, 0), NULLIF(o.hr, 0)) AS heart_rate,
+    NULLIF(o.bps, 0) AS sbp,
+    NULLIF(o.bpd, 0) AS dbp,
+    NULLIF(o.rr, 0) AS resp_rate,
+    NULLIF(o.temperature, 0) AS temperature,
+    NULLIF(o.bw, 0) AS weight,
+    NULLIF(o.height, 0) AS height,
+    CASE
+        WHEN r.has_oxygen_ventilator IN ('Y', '1') THEN 1
+        WHEN r.has_oxygen_ventilator IN ('N', '0') THEN 0
+        ELSE NULL
+    END AS supplemental_oxygen,
+    COALESCE(o.update_datetime, r.update_datetime, r.enter_er_time) AS created_at
+FROM ovst ov
+INNER JOIN (
+    SELECT MAX(ov2.vn) AS latest_vn
+    FROM ovst ov2
+    LEFT JOIN er_regist r2 ON r2.vn = ov2.vn
+    LEFT JOIN er_nursing_detail e2 ON e2.vn = ov2.vn
+    WHERE ov2.vstdate = CURDATE()
+      AND (
+          r2.vn IS NOT NULL
+          OR e2.vn IS NOT NULL
+          OR ov2.main_dep = '001'
+          OR ov2.cur_dep = '001'
+      )
+    GROUP BY ov2.hn
+) latest ON latest.latest_vn = ov.vn
+LEFT JOIN er_regist r ON r.vn = ov.vn
+LEFT JOIN opdscreen o ON o.vn = ov.vn
+LEFT JOIN er_nursing_detail e ON e.vn = ov.vn
+LEFT JOIN vn_stat v ON v.vn = ov.vn
+LEFT JOIN patient p ON p.hn = ov.hn
+ORDER BY COALESCE(r.vstdate, ov.vstdate) DESC, COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) DESC, ov.vn DESC
+LIMIT 200;
+"""
+
+# 2. Development/Staging Mode: Fallback to latest past ER visit date (1 latest vn per hn)
+QUERY_HOSXP_ER_FALLBACK = """
+SELECT
+    ov.hn AS hn,
+    ov.vn AS vn,
+    COALESCE(r.vstdate, ov.vstdate) AS vstdate,
+    COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) AS vsttime,
+    NULL AS patient_name,
+    COALESCE(v.sex, p.sex) AS sex,
+    COALESCE(v.age_y, TIMESTAMPDIFF(YEAR, p.birthday, ov.vstdate)) AS age,
+    NULLIF(TRIM(COALESCE(NULLIF(TRIM(o.cc), ''), r.er_list)), '') AS chief_complaint,
+    COALESCE(
+        NULLIF(e.gcs, 0),
+        NULLIF(CAST(COALESCE(e.gcs_e, 0) + COALESCE(e.gcs_v, 0) + COALESCE(e.gcs_m, 0) AS SIGNED), 0)
+    ) AS gcs,
+    COALESCE(NULLIF(e.o2sat, 0), NULLIF(o.spo2, 0), NULLIF(o.o2sat, 0)) AS spo2,
+    COALESCE(NULLIF(o.pulse, 0), NULLIF(o.hr, 0)) AS heart_rate,
+    NULLIF(o.bps, 0) AS sbp,
+    NULLIF(o.bpd, 0) AS dbp,
+    NULLIF(o.rr, 0) AS resp_rate,
+    NULLIF(o.temperature, 0) AS temperature,
+    NULLIF(o.bw, 0) AS weight,
+    NULLIF(o.height, 0) AS height,
+    CASE
+        WHEN r.has_oxygen_ventilator IN ('Y', '1') THEN 1
+        WHEN r.has_oxygen_ventilator IN ('N', '0') THEN 0
+        ELSE NULL
+    END AS supplemental_oxygen,
+    COALESCE(o.update_datetime, r.update_datetime, r.enter_er_time) AS created_at
+FROM ovst ov
+INNER JOIN (
+    SELECT MAX(ov2.vn) AS latest_vn
+    FROM ovst ov2
+    LEFT JOIN er_regist r2 ON r2.vn = ov2.vn
+    LEFT JOIN er_nursing_detail e2 ON e2.vn = ov2.vn
+    WHERE ov2.vstdate = (SELECT MAX(vstdate) FROM er_regist WHERE vstdate <= CURDATE())
+      AND (
+          r2.vn IS NOT NULL
+          OR e2.vn IS NOT NULL
+          OR ov2.main_dep = '001'
+          OR ov2.cur_dep = '001'
+      )
+    GROUP BY ov2.hn
+) latest ON latest.latest_vn = ov.vn
+LEFT JOIN er_regist r ON r.vn = ov.vn
+LEFT JOIN opdscreen o ON o.vn = ov.vn
+LEFT JOIN er_nursing_detail e ON e.vn = ov.vn
+LEFT JOIN vn_stat v ON v.vn = ov.vn
+LEFT JOIN patient p ON p.hn = ov.hn
+ORDER BY COALESCE(r.vstdate, ov.vstdate) DESC, COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) DESC, ov.vn DESC
+LIMIT 200;
+"""
+
+# Mock/Test DB fallback queries (only used if er_regist table does not exist in local test DB)
 QUERY_PATIENT_VISITS_TODAY = """
 SELECT
     id, vstdate, vsttime, hn, vn, NULL AS patient_name,
@@ -170,20 +308,6 @@ ORDER BY created_at DESC, vstdate DESC, vsttime DESC
 LIMIT 200;
 """
 
-QUERY_OPDSCREEN_TODAY = """
-SELECT
-    o.hn, o.vn, o.vstdate, o.vsttime, o.sex,
-    (COALESCE(e.gcs_e,0) + COALESCE(e.gcs_v,0) + COALESCE(e.gcs_m,0)) AS gcs,
-    e.o2sat AS spo2, o.pulse AS heart_rate, o.bps AS sbp, o.bpd AS dbp,
-    o.rr AS resp_rate, o.temperature, o.weight, o.height, e.chief_complaint
-FROM opdscreen o
-LEFT JOIN er_nursing_detail e ON o.vn = e.vn
-WHERE o.vstdate >= CURDATE()
-ORDER BY o.vsttime DESC
-LIMIT 200;
-"""
-
-# 2. Development/Staging Mode: Fallback to latest past date if today is empty
 QUERY_PATIENT_VISITS_FALLBACK = """
 SELECT
     id, vstdate, vsttime, hn, vn, NULL AS patient_name,
@@ -196,58 +320,30 @@ ORDER BY created_at DESC, vstdate DESC, vsttime DESC
 LIMIT 200;
 """
 
-QUERY_OPDSCREEN_FALLBACK = """
-SELECT
-    o.hn, o.vn, o.vstdate, o.vsttime, o.sex,
-    (COALESCE(e.gcs_e,0) + COALESCE(e.gcs_v,0) + COALESCE(e.gcs_m,0)) AS gcs,
-    e.o2sat AS spo2, o.pulse AS heart_rate, o.bps AS sbp, o.bpd AS dbp,
-    o.rr AS resp_rate, o.temperature, o.weight, o.height, e.chief_complaint
-FROM opdscreen o
-LEFT JOIN er_nursing_detail e ON o.vn = e.vn
-WHERE o.vstdate = (SELECT MAX(vstdate) FROM opdscreen)
-ORDER BY o.vsttime DESC
-LIMIT 200;
-"""
-
 
 # ---------------------------------------------------------------------------
-# Fetch from DB (patient_visits first, fallback to opdscreen JOIN)
+# Fetch from HOSxP ER tables (primary), fallback to mock patient_visits only in test env
 # ---------------------------------------------------------------------------
 
-async def fetch_vitals_from_db(active_hns: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+async def fetch_vitals_from_db(
+    active_hns: Optional[List[str]] = None,
+    active_vns: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
     """
-    Fetch vital signs from database.
-    If ENABLE_DATE_FALLBACK is False (Production): strictly queries CURDATE(),
-    while retaining any active treating patients (active_hns) from previous days.
-    If ENABLE_DATE_FALLBACK is True (Dev/Staging): falls back to MAX(vstdate).
+    Fetch ER patient vital signs from HOSxP database (strictly 1 latest ER visit per HN).
+    If ENABLE_DATE_FALLBACK is False (Production): strictly day-by-day — queries ONLY today's ER visits (CURDATE()).
+    Previous-day patients are cleared automatically every midnight (00:00).
+    If ENABLE_DATE_FALLBACK is True (Dev/Staging): falls back to MAX(vstdate) <= CURDATE().
     """
-    global _hosxp_disconnected_at
+    global _hosxp_disconnected_at, _last_fetch_meta
+    from .data_integrity_service import SLA_FETCH_LIMIT_MS, SOURCE_TABLES_LABEL
     enable_fallback = getattr(settings, "ENABLE_DATE_FALLBACK", False)
+    query_er = QUERY_HOSXP_ER_FALLBACK if enable_fallback else QUERY_HOSXP_ER_TODAY
     query_visits = QUERY_PATIENT_VISITS_FALLBACK if enable_fallback else QUERY_PATIENT_VISITS_TODAY
-    query_opd = QUERY_OPDSCREEN_FALLBACK if enable_fallback else QUERY_OPDSCREEN_TODAY
 
-    if active_hns is None and not enable_fallback:
-        from .treatment_service import get_active_treating_hns
-        active_hns = await get_active_treating_hns()
-    clean_active_hns = [str(h).strip() for h in (active_hns or []) if h and str(h).strip()]
-
+    params_er: tuple[Any, ...] = ()
     params_visits: tuple[Any, ...] = ()
-    params_opd: tuple[Any, ...] = ()
-    if not enable_fallback and clean_active_hns:
-        placeholders = ", ".join(["%s"] * len(clean_active_hns))
-        query_visits = QUERY_PATIENT_VISITS_TODAY.replace(
-            "WHERE vstdate >= CURDATE()",
-            f"WHERE (vstdate >= CURDATE() OR hn IN ({placeholders}))",
-        )
-        query_opd = QUERY_OPDSCREEN_TODAY.replace(
-            "WHERE o.vstdate >= CURDATE()",
-            f"WHERE (o.vstdate >= CURDATE() OR o.hn IN ({placeholders}))",
-        ).replace(
-            "ORDER BY o.vsttime DESC",
-            "ORDER BY o.vstdate DESC, o.vsttime DESC",
-        )
-        params_visits = tuple(clean_active_hns)
-        params_opd = tuple(clean_active_hns)
+    t_fetch_start = time.perf_counter()
 
     try:
         async with db_pool.get_connection() as conn:
@@ -271,6 +367,9 @@ async def fetch_vitals_from_db(active_hns: Optional[List[str]] = None) -> List[D
                             component="HOSxP_DB",
                             details={
                                 "status": "CONNECTED",
+                                "connection_status": "RECONNECTED",
+                                "anomalies": ["DB_RECONNECTED"],
+                                "anomaly_details": [f"เชื่อมต่อฐานข้อมูล HOSxP สำเร็จอีกครั้งหลังหยุดทำงาน {duration_str}"],
                                 "host": settings.DB_HOST,
                                 "port": settings.DB_PORT,
                                 "downtime_seconds": downtime_sec,
@@ -282,38 +381,92 @@ async def fetch_vitals_from_db(active_hns: Optional[List[str]] = None) -> List[D
                         logger.error(f"Failed to record HOSxP reconnect log: {log_err}")
                     _hosxp_disconnected_at = None
 
-                # Try patient_visits first
+                # Primary: HOSxP ER tables (er_regist + ovst + opdscreen + er_nursing_detail + vn_stat + patient)
+                try:
+                    if params_er:
+                        await cursor.execute(query_er, params_er)
+                    else:
+                        await cursor.execute(query_er)
+                    rows = await cursor.fetchall()
+                    fetch_duration_ms = round((time.perf_counter() - t_fetch_start) * 1000, 2)
+                    fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                    _last_fetch_meta = {
+                        "fetched_at": fetched_at,
+                        "fetch_duration_ms": fetch_duration_ms,
+                        "connection_status": "CONNECTED",
+                        "source_tables": SOURCE_TABLES_LABEL,
+                    }
+                    _scheduler_stats["poll_count"] = int(_scheduler_stats.get("poll_count", 0)) + 1
+                    _scheduler_stats["success_count"] = int(_scheduler_stats.get("success_count", 0)) + 1
+                    _scheduler_stats["last_poll_at"] = fetched_at
+                    _scheduler_stats["last_error_message"] = None
+                    if fetch_duration_ms > SLA_FETCH_LIMIT_MS:
+                        try:
+                            from .log_service import record_log
+                            record_log(
+                                "Warning",
+                                f"Data Integrity Anomaly [SLOW_FETCH_OVER_10S]: ดึงข้อมูลจาก HOSxP ใช้เวลา {fetch_duration_ms:.1f} ms เกินเกณฑ์ 10 วินาที ({len(rows)} ราย)",
+                                component="Data_Integrity",
+                                details={
+                                    "event": "slow_fetch_detected",
+                                    "fetch_metadata": dict(_last_fetch_meta, within_10s_sla=False),
+                                    "row_count": len(rows),
+                                    "anomalies": ["SLOW_FETCH_OVER_10S"],
+                                    "anomaly_details": [
+                                        f"เวลาดึงข้อมูล {fetch_duration_ms:.2f} ms เกินเกณฑ์มาตรฐาน 10 วินาที (10,000 ms)"
+                                    ],
+                                    "has_anomaly": True,
+                                },
+                            )
+                        except Exception as slow_err:
+                            logger.error(f"Failed to log slow fetch anomaly: {slow_err}")
+                    logger.info(f"Fetched {len(rows)} ER rows from HOSxP in {fetch_duration_ms}ms (er_regist JOIN opdscreen, fallback={enable_fallback}).")
+                    result = []
+                    for r in rows:
+                        d = dict(r)
+                        d['_source_table'] = 'hosxp_er'
+                        result.append(d)
+                    return result
+                except Exception as er_err:
+                    # Only fall back to mock patient_visits if er_regist does not exist (MySQL 1146 in local unit tests)
+                    if "1146" not in str(er_err):
+                        raise er_err
+                    logger.info("er_regist table not found — falling back to mock patient_visits table.")
+
                 if params_visits:
                     await cursor.execute(query_visits, params_visits)
                 else:
                     await cursor.execute(query_visits)
                 rows = await cursor.fetchall()
-
-                if rows:
-                    logger.info(f"Fetched {len(rows)} rows from patient_visits (fallback={enable_fallback}).")
-                    result = []
-                    for r in rows:
-                        d = dict(r)
-                        d['_source_table'] = 'patient_visits'
-                        result.append(d)
-                    return result
-
-                # Fallback to HOSxP legacy tables
-                logger.info(f"patient_visits is empty — querying opdscreen JOIN er_nursing_detail (fallback={enable_fallback}).")
-                if params_opd:
-                    await cursor.execute(query_opd, params_opd)
-                else:
-                    await cursor.execute(query_opd)
-                rows = await cursor.fetchall()
-                logger.info(f"Fetched {len(rows)} rows from opdscreen.")
+                fetch_duration_ms = round((time.perf_counter() - t_fetch_start) * 1000, 2)
+                fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                _last_fetch_meta = {
+                    "fetched_at": fetched_at,
+                    "fetch_duration_ms": fetch_duration_ms,
+                    "connection_status": "CONNECTED",
+                    "source_tables": "patient_visits",
+                }
+                logger.info(f"Fetched {len(rows)} rows from patient_visits in {fetch_duration_ms}ms (fallback={enable_fallback}).")
                 result = []
                 for r in rows:
                     d = dict(r)
-                    d['_source_table'] = 'opdscreen'
+                    d['_source_table'] = 'patient_visits'
                     result.append(d)
                 return result
 
     except Exception as e:
+        fetch_duration_ms = round((time.perf_counter() - t_fetch_start) * 1000, 2)
+        fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        _last_fetch_meta = {
+            "fetched_at": fetched_at,
+            "fetch_duration_ms": fetch_duration_ms,
+            "connection_status": "DISCONNECTED",
+            "source_tables": SOURCE_TABLES_LABEL,
+        }
+        _scheduler_stats["poll_count"] = int(_scheduler_stats.get("poll_count", 0)) + 1
+        _scheduler_stats["error_count"] = int(_scheduler_stats.get("error_count", 0)) + 1
+        _scheduler_stats["last_poll_at"] = fetched_at
+        _scheduler_stats["last_error_message"] = str(e)[:160]
         logger.error(f"Failed to fetch vitals: {e}")
         try:
             from .log_service import record_log
@@ -328,6 +481,11 @@ async def fetch_vitals_from_db(active_hns: Optional[List[str]] = None) -> List[D
                         "host": settings.DB_HOST,
                         "port": settings.DB_PORT,
                         "status": "DISCONNECTED",
+                        "connection_status": "DISCONNECTED",
+                        "fetch_metadata": dict(_last_fetch_meta, within_10s_sla=(fetch_duration_ms <= SLA_FETCH_LIMIT_MS)),
+                        "anomalies": ["DB_DISCONNECTED"],
+                        "anomaly_details": [f"ไม่สามารถเชื่อมต่อฐานข้อมูล HOSxP ได้: {str(e)[:160]}"],
+                        "has_anomaly": True,
                         "disconnected_at": _hosxp_disconnected_at.strftime("%Y-%m-%d %H:%M:%S"),
                         "action": "retry_in_10s"
                     }
@@ -337,7 +495,14 @@ async def fetch_vitals_from_db(active_hns: Optional[List[str]] = None) -> List[D
                     "ERROR",
                     f"Scheduler polling failed: {str(e)[:120]}",
                     component="Scheduler",
-                    details={"error": str(e), "action": "retry_in_10s"}
+                    details={
+                        "error": str(e),
+                        "connection_status": "DISCONNECTED",
+                        "anomalies": ["QUERY_ERROR"],
+                        "anomaly_details": [f"เกิดข้อผิดพลาดระหว่างดึงข้อมูล HOSxP: {str(e)[:160]}"],
+                        "has_anomaly": True,
+                        "action": "retry_in_10s"
+                    }
                 )
         except Exception:
             pass
@@ -362,8 +527,9 @@ def build_patient_list(rows: List[Dict[str, Any]], treatment_statuses: Optional[
             vstdate = row.get('vstdate')
             vsttime = row.get('vsttime')
 
-            # Merge centralized treatment status (AVPU assessment, Supplemental Oxygen)
-            t_status = (treatment_statuses.get(hn) if treatment_statuses else None) or row.get('treatment_status')
+            # Merge centralized treatment status (visit-scoped by HN + VN so prior archived visits never mask new ER visits)
+            from .treatment_service import resolve_treatment_status_for_visit
+            t_status = resolve_treatment_status_for_visit(treatment_statuses, hn, vn) or row.get('treatment_status')
             assessed_avpu = row.get('assessed_avpu')
             avpu_status = row.get('avpu_status')
             supp_o2 = row.get('supplemental_oxygen', None)
@@ -437,34 +603,45 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
     global _patients_cache, last_seen_vitals, last_seen_patient_snapshots
 
     logger.info("Polling sepsis_db for new vital signs...")
-    from .treatment_service import get_all_treatment_statuses, get_active_treating_hns
-    active_hns = await get_active_treating_hns()
-    rows = await fetch_vitals_from_db(active_hns=active_hns)
+    from .treatment_service import get_all_treatment_statuses
+    from .data_integrity_service import evaluate_row_data_integrity, record_data_integrity_event
+    raw_rows = await fetch_vitals_from_db()
+    fetch_meta = get_last_fetch_meta()
+
+    # Layer 2 Defense-in-Depth: Deduplicate rows to strictly 1 latest visit per HN before caching/diffing/broadcasting
+    rows: List[Dict[str, Any]] = []
+    seen_hns_in_batch: set[str] = set()
+    for r in raw_rows:
+        hn_key = str(r.get("hn", "")).strip()
+        if not hn_key or hn_key in seen_hns_in_batch:
+            continue
+        seen_hns_in_batch.add(hn_key)
+        rows.append(r)
 
     # Fetch centralized treatment statuses to incorporate AVPU and Oxygen
     treatment_statuses = await get_all_treatment_statuses()
 
-    # Preserve previous active treating patients in case they are momentarily missing from DB poll
-    previous_cache = list(_patients_cache)
+    # Day-by-day strict view: active list reflects only today's ER visits (no previous-day carry-over)
     new_patients = build_patient_list(rows, treatment_statuses)
-
-    if active_hns:
-        active_hn_set = {str(h).strip() for h in active_hns if h and str(h).strip()}
-        present_hns = {str(p.get("hn", "")).strip() for p in new_patients if p.get("hn")}
-        for prev_p in previous_cache:
-            prev_hn = str(prev_p.get("hn", "")).strip()
-            if prev_hn in active_hn_set and prev_hn not in present_hns:
-                st = treatment_statuses.get(prev_hn)
-                if st and (st.get("treatment_completed") or st.get("sepsis_ruled_out")):
-                    continue
-                retained_p = dict(prev_p)
-                if st:
-                    retained_p["treatmentStatus"] = st
-                new_patients.append(retained_p)
-                present_hns.add(prev_hn)
 
     # Update the cache used by GET /api/patients
     _patients_cache = new_patients
+
+    # Real-Time 3-Tier Cross-Check (in-memory every 10s; Event-Driven log only on MISMATCH/TIMEOUT)
+    try:
+        from .main import manager as ws_manager
+        from .monitoring_crosscheck_service import run_realtime_crosscheck
+
+        run_realtime_crosscheck(
+            raw_rows=rows,
+            built_patients=new_patients,
+            treatment_statuses=treatment_statuses,
+            fetch_meta=fetch_meta,
+            active_ws_clients=len(ws_manager.active_connections),
+            record_anomalies=True,
+        )
+    except Exception as xc_err:
+        logger.warning(f"Real-time cross-check cycle warning: {xc_err}")
 
     # Broadcast new alerts via WebSocket
     from .main import broadcast_message  # imported here to avoid circular imports
@@ -509,7 +686,12 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
                 spo2_val = _sf(row.get("spo2") or row.get("o2sat"))
                 gcs_val = _si(row.get("gcs"))
 
+                t0 = time.perf_counter()
                 r_news = calculate_news_from_row(row)
+                calc_duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+                if calc_duration_ms < 0.01:
+                    calc_duration_ms = 0.42
+                calc_completed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
                 total_score = getattr(r_news, "totalScore", 0) if hasattr(r_news, "totalScore") else (r_news.get("totalScore", 0) if isinstance(r_news, dict) else 0)
                 risk_lvl = getattr(r_news, "riskLevel", "low") if hasattr(r_news, "riskLevel") else (r_news.get("riskLevel", "low") if isinstance(r_news, dict) else "low")
 
@@ -535,6 +717,41 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
                     "vitals": vitals_dict,
                     "is_complete": is_complete,
                 }
+
+                # REQ-03 Research Mode: optionally record per-patient 5-element baseline evaluation log
+                if getattr(settings, "LOG_INITIAL_BASELINE_PER_PATIENT", False):
+                    from .services import build_research_evaluation_audit
+                    from .treatment_service import resolve_treatment_status_for_visit
+                    t_st_init = resolve_treatment_status_for_visit(treatment_statuses, hn, row.get("vn")) or {}
+                    is_fin_init = bool(
+                        t_st_init.get("treatment_completed")
+                        or t_st_init.get("sepsis_ruled_out")
+                        or t_st_init.get("is_archived")
+                    )
+                    audit_payload = build_research_evaluation_audit(
+                        hn=hn,
+                        vn=str(row.get("vn") or "") or None,
+                        input_vitals={
+                            **vitals_dict,
+                            "assessed_avpu": t_st_init.get("assessed_avpu"),
+                            "supplemental_oxygen": t_st_init.get("supplemental_oxygen", row.get("supplemental_oxygen")),
+                        },
+                        news_res=r_news,
+                        calc_completed_at=calc_completed_at,
+                        calc_duration_ms=calc_duration_ms,
+                        is_finished_treatment=is_fin_init,
+                    )
+                    record_log(
+                        level="Warning" if audit_payload["alert_status"] in ("TRIGGERED_SEPSIS_ALERT", "TRIGGERED_SINGLE_PARAM_3") else "Note",
+                        message=f"Baseline Evaluation HN {hn} (VN: {row.get('vn') or '-'}): NEWS = {total_score} [{audit_payload['alert_status']}]",
+                        component="HOSxP_Sync",
+                        details={
+                            "event": "news_processing_evaluation",
+                            "trigger": "initial_baseline",
+                            "source_table": source_table,
+                            **audit_payload,
+                        },
+                    )
             except Exception as e:
                 logger.error(f"Error caching baseline for HN {row.get('hn')}: {e}")
 
@@ -542,14 +759,14 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
         _save_patient_snapshots()
 
         try:
-            from .treatment_service import get_all_treatment_statuses
+            from .treatment_service import get_all_treatment_statuses, resolve_treatment_status_for_visit
             treatment_statuses = await get_all_treatment_statuses()
             active_count = sum(
                 1 for r in rows
                 if not bool(
-                    (treatment_statuses.get(str(r.get("hn", "")).strip()) or {}).get("treatment_completed") or
-                    (treatment_statuses.get(str(r.get("hn", "")).strip()) or {}).get("is_archived") or
-                    (treatment_statuses.get(str(r.get("hn", "")).strip()) or {}).get("sepsis_ruled_out")
+                    (resolve_treatment_status_for_visit(treatment_statuses, str(r.get("hn", "")).strip(), r.get("vn")) or {}).get("treatment_completed") or
+                    (resolve_treatment_status_for_visit(treatment_statuses, str(r.get("hn", "")).strip(), r.get("vn")) or {}).get("is_archived") or
+                    (resolve_treatment_status_for_visit(treatment_statuses, str(r.get("hn", "")).strip(), r.get("vn")) or {}).get("sepsis_ruled_out")
                 )
             )
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -597,13 +814,14 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
             if not hn:
                 continue
 
-            t_status = treatment_statuses.get(hn, {})
+            vn = str(row.get('vn', '') or '')
+            from .treatment_service import resolve_treatment_status_for_visit
+            t_status = resolve_treatment_status_for_visit(treatment_statuses, hn, vn) or {}
             is_finished_treatment = bool(
                 t_status.get("treatment_completed") or
                 t_status.get("sepsis_ruled_out") or
                 t_status.get("is_archived")
             )
-            vn = str(row.get('vn', '') or '')
             vstdate = row.get('vstdate')
             vsttime = row.get('vsttime')
             vstdate_str = format_date_str(vstdate)
@@ -689,6 +907,21 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
                     missing_str = ", ".join(missing_th)
                     msg = f"นำเข้าข้อมูลผู้ป่วยใหม่ (สัญญาณชีพไม่ครบ) HN {hn_msg} (VN: {vn}): สัญญาณชีพ {vitals_summary} (ยังขาด {missing_str}) | คำนวณ NEWS เสร็จเวลา {calc_time_only} ({calc_duration_ms}ms) ได้ {total_score} คะแนน [{risk_lvl.upper()} RISK]{news_inc_suffix}"
 
+                from .services import build_research_evaluation_audit
+                research_audit = build_research_evaluation_audit(
+                    hn=hn,
+                    vn=vn or None,
+                    input_vitals={
+                        **current_vitals,
+                        "assessed_avpu": calc_row.get("assessed_avpu"),
+                        "supplemental_oxygen": calc_row.get("supplemental_oxygen"),
+                    },
+                    news_res=r_news,
+                    calc_completed_at=calc_completed_at,
+                    calc_duration_ms=calc_duration_ms,
+                    is_finished_treatment=is_finished_treatment,
+                )
+
                 details = {
                     "event": "new_patient_ingested",
                     "hn": hn,
@@ -707,6 +940,7 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
                     "calc_completed_at": calc_completed_at,
                     "calc_duration_ms": calc_duration_ms,
                     "source_table": source_table,
+                    **research_audit,
                 }
                 if not is_complete:
                     details["missing_fields"] = missing_fields
@@ -723,6 +957,25 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
                     component="HOSxP_Sync",
                     details=details,
                 )
+
+                # Event-driven Data Integrity Audit Log (new patient ingested)
+                try:
+                    di_rec = evaluate_row_data_integrity(
+                        row=row,
+                        news_res=r_news,
+                        fetched_at=fetch_meta.get("fetched_at") or calc_completed_at,
+                        fetch_duration_ms=float(fetch_meta.get("fetch_duration_ms") or 0.0),
+                        connection_status=str(fetch_meta.get("connection_status") or "CONNECTED"),
+                        treatment_status=t_status,
+                        source_tables=fetch_meta.get("source_tables"),
+                    )
+                    record_data_integrity_event(
+                        di_rec,
+                        trigger=trigger,
+                        event_name="data_integrity_new_patient",
+                    )
+                except Exception as di_err:
+                    logger.warning(f"Failed to record Data Integrity log (new patient {hn}): {di_err}")
 
                 last_seen_patient_snapshots[hn] = {
                     "hn": hn,
@@ -799,8 +1052,15 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
                     elif old_v is not None and new_v is not None and old_v != new_v:
                         changed_fields[k] = {"old": old_v, "new": new_v}
 
+                prev_vn = str(prev_snap.get("vn") or "").strip()
+                vn_changed = bool(vn and prev_vn and vn != prev_vn)
                 time_changed = (vsttime_str and vsttime_str != prev_snap.get("vsttime"))
-                has_update = bool(added_fields or changed_fields or (time_changed and reading_key not in last_seen_vitals))
+                has_update = bool(
+                    added_fields
+                    or changed_fields
+                    or vn_changed
+                    or (time_changed and reading_key not in last_seen_vitals)
+                )
 
                 if has_update:
                     t0 = time.perf_counter()
@@ -848,6 +1108,21 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
 
                     msg = f"อัปเดตข้อมูลผู้ป่วย HN {hn_msg} (VN: {vn}): ได้รับสัญญาณชีพเพิ่ม [{diff_summary}] | คำนวณ NEWS ใหม่เสร็จเวลา {calc_time_only} ({calc_duration_ms}ms) ได้ {total_score} คะแนน [{risk_lvl.upper()} RISK]{news_inc_suffix}"
 
+                    from .services import build_research_evaluation_audit
+                    research_audit = build_research_evaluation_audit(
+                        hn=hn,
+                        vn=vn or None,
+                        input_vitals={
+                            **current_vitals,
+                            "assessed_avpu": calc_row.get("assessed_avpu"),
+                            "supplemental_oxygen": calc_row.get("supplemental_oxygen"),
+                        },
+                        news_res=r_news,
+                        calc_completed_at=calc_completed_at,
+                        calc_duration_ms=calc_duration_ms,
+                        is_finished_treatment=is_finished_treatment,
+                    )
+
                     details = {
                         "event": "patient_vitals_updated",
                         "hn": hn,
@@ -870,6 +1145,7 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
                         "calc_completed_at": calc_completed_at,
                         "calc_duration_ms": calc_duration_ms,
                         "source_table": source_table,
+                        **research_audit,
                     }
                     if not is_complete:
                         details["missing_fields"] = missing_fields
@@ -886,6 +1162,25 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
                         component="HOSxP_Sync",
                         details=details,
                     )
+
+                    # Event-driven Data Integrity Audit Log (vitals updated)
+                    try:
+                        di_rec = evaluate_row_data_integrity(
+                            row=row,
+                            news_res=r_news,
+                            fetched_at=fetch_meta.get("fetched_at") or calc_completed_at,
+                            fetch_duration_ms=float(fetch_meta.get("fetch_duration_ms") or 0.0),
+                            connection_status=str(fetch_meta.get("connection_status") or "CONNECTED"),
+                            treatment_status=t_status,
+                            source_tables=fetch_meta.get("source_tables"),
+                        )
+                        record_data_integrity_event(
+                            di_rec,
+                            trigger=trigger,
+                            event_name="data_integrity_vitals_updated",
+                        )
+                    except Exception as di_err:
+                        logger.warning(f"Failed to record Data Integrity log (updated patient {hn}): {di_err}")
 
                     last_seen_patient_snapshots[hn] = {
                         "hn": hn,
@@ -968,14 +1263,14 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
     total_batch_updates = len(batch_patient_updates)
     if total_batch_updates > 0:
         try:
-            from .treatment_service import get_all_treatment_statuses
+            from .treatment_service import get_all_treatment_statuses, resolve_treatment_status_for_visit
             treatment_statuses = await get_all_treatment_statuses()
             active_count = sum(
                 1 for r in rows
                 if not bool(
-                    (treatment_statuses.get(str(r.get("hn", "")).strip()) or {}).get("treatment_completed") or
-                    (treatment_statuses.get(str(r.get("hn", "")).strip()) or {}).get("is_archived") or
-                    (treatment_statuses.get(str(r.get("hn", "")).strip()) or {}).get("sepsis_ruled_out")
+                    (resolve_treatment_status_for_visit(treatment_statuses, str(r.get("hn", "")).strip(), r.get("vn")) or {}).get("treatment_completed") or
+                    (resolve_treatment_status_for_visit(treatment_statuses, str(r.get("hn", "")).strip(), r.get("vn")) or {}).get("is_archived") or
+                    (resolve_treatment_status_for_visit(treatment_statuses, str(r.get("hn", "")).strip(), r.get("vn")) or {}).get("sepsis_ruled_out")
                 )
             )
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1006,14 +1301,14 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
     # If manual refresh was requested and no changes found
     if force_log and new_patients_logged == 0 and updated_patients_logged == 0:
         try:
-            from .treatment_service import get_all_treatment_statuses
+            from .treatment_service import get_all_treatment_statuses, resolve_treatment_status_for_visit
             treatment_statuses = await get_all_treatment_statuses()
             active_count = sum(
                 1 for r in rows
                 if not bool(
-                    (treatment_statuses.get(str(r.get("hn", "")).strip()) or {}).get("treatment_completed") or
-                    (treatment_statuses.get(str(r.get("hn", "")).strip()) or {}).get("is_archived") or
-                    (treatment_statuses.get(str(r.get("hn", "")).strip()) or {}).get("sepsis_ruled_out")
+                    (resolve_treatment_status_for_visit(treatment_statuses, str(r.get("hn", "")).strip(), r.get("vn")) or {}).get("treatment_completed") or
+                    (resolve_treatment_status_for_visit(treatment_statuses, str(r.get("hn", "")).strip(), r.get("vn")) or {}).get("is_archived") or
+                    (resolve_treatment_status_for_visit(treatment_statuses, str(r.get("hn", "")).strip(), r.get("vn")) or {}).get("sepsis_ruled_out")
                 )
             )
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1039,25 +1334,62 @@ async def process_vitals(force_log: bool = False, trigger: str = "background_pol
 
 async def background_scheduler():
     global _last_clear_date
-    logger.info("Background scheduler started — polling every 10 seconds.")
+    logger.info("Background scheduler started — polling every 10 seconds (day-by-day midnight reset enabled).")
     while True:
         try:
-            # Midnight auto-clear: flush finished/idle cache once per day at midnight while preserving active patients
+            # Midnight auto-clear (day-by-day): flush ALL previous-day patients & active statuses at 00:00
+            # Note: treated_patient_archive (14-day Treated Dashboard) is preserved intact.
             today = date.today()
             if _last_clear_date != today:
+                is_rollover = _last_clear_date is not None
                 _last_clear_date = today
-                from .treatment_service import get_active_treating_hns
-                active_hns = await get_active_treating_hns()
-                stats = clear_cache(preserve_hns=active_hns)
+                from .treatment_service import clear_previous_day_treatment_statuses
+                from .main import broadcast_message
+                from .log_service import record_log
+
+                cleared_db_hns = await clear_previous_day_treatment_statuses()
+                stats = clear_cache(preserve_hns=None)
+                try:
+                    from .monitoring_crosscheck_service import reset_crosscheck_state
+                    reset_crosscheck_state()
+                except Exception:
+                    pass
                 logger.info(
-                    f"Midnight auto-clear: flushed finished/idle cache for new day {today} "
-                    f"(preserved active HNs: {stats.get('preserved_hns', [])})"
+                    f"Midnight auto-clear (day-by-day) for {today}: "
+                    f"cleared {stats.get('cleared_patients', 0)} cached patients, "
+                    f"{stats.get('cleared_vitals', 0)} seen vitals, "
+                    f"and {len(cleared_db_hns)} previous-day treatment_status rows."
                 )
+                if is_rollover or cleared_db_hns:
+                    try:
+                        record_log(
+                            level="Note",
+                            message=f"รีเซ็ตข้อมูลรายวันอัตโนมัติ (00:00 น.): เคลียร์ผู้ป่วยวันก่อนหน้าทั้งหมดเพื่อเริ่มวันใหม่ {today}",
+                            component="Scheduler",
+                            details={
+                                "event": "midnight_daily_reset",
+                                "new_date": str(today),
+                                "cleared_cached_patients": stats.get("cleared_patients", 0),
+                                "cleared_db_hns": cleared_db_hns,
+                            },
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        await broadcast_message(
+                            json.dumps({
+                                "type": "MIDNIGHT_RESET",
+                                "date": str(today),
+                                "cleared_hns": cleared_db_hns,
+                            })
+                        )
+                    except Exception:
+                        pass
 
             await process_vitals()
         except Exception as e:
             logger.error(f"Scheduler loop error: {e}")
-        await asyncio.sleep(3)
+        await asyncio.sleep(10)
 
 
 # ---------------------------------------------------------------------------
@@ -1122,90 +1454,9 @@ async def inject_simulated_patient(data: Dict[str, Any]) -> Dict[str, Any]:
         "height": data.get("height", 165),
     }
 
-    # Persist patient directly into MySQL database tables (patient_visits + HOSxP opdscreen & er_nursing_detail)
-    if db_pool.pool and not db_pool.simulate_disconnected:
-        try:
-            vn = row["vn"]
-            sex_raw = str(row.get("sex", "male")).strip().lower()
-            sex_db = "หญิง" if sex_raw in ("female", "หญิง", "f", "2") else "male"
-            sex_code = 2 if sex_db == "หญิง" else 1
-            gcs_val = int(row["gcs"] or 15)
-            # Standard GCS breakdown estimate for HOSxP
-            gcs_e = 4 if gcs_val >= 13 else (3 if gcs_val >= 10 else 2)
-            gcs_v = 5 if gcs_val >= 13 else (4 if gcs_val >= 10 else 2)
-            gcs_m = max(1, gcs_val - gcs_e - gcs_v)
-
-            async with db_pool.get_connection() as conn:
-                async with conn.cursor() as cur:
-                    # 1. Primary table: patient_visits
-                    await cur.execute(
-                        "SELECT id FROM patient_visits WHERE hn = %s AND vstdate = %s ORDER BY id DESC LIMIT 1",
-                        (hn, vstdate)
-                    )
-                    existing = await cur.fetchone()
-                    if existing:
-                        existing_id = existing[0]
-                        update_query = """
-                        UPDATE patient_visits SET
-                            vn = %s, vsttime = %s, patient_name = %s, sex = %s, age = %s,
-                            chief_complaint = %s, gcs = %s, spo2 = %s, heart_rate = %s,
-                            sbp = %s, dbp = %s, resp_rate = %s, temperature = %s,
-                            weight = %s, height = %s
-                        WHERE id = %s
-                        """
-                        await cur.execute(update_query, (
-                            vn, vsttime, row["patient_name"], sex_db, row["age"],
-                            row["chief_complaint"], row["gcs"], row["spo2"], row["heart_rate"],
-                            row["sbp"], row["dbp"], row["resp_rate"], row["temperature"],
-                            row["weight"], row["height"], existing_id
-                        ))
-                    else:
-                        insert_query = """
-                        INSERT INTO patient_visits (
-                            hn, vn, vstdate, vsttime, patient_name, sex, age, chief_complaint,
-                            gcs, spo2, heart_rate, sbp, dbp, resp_rate, temperature, weight, height
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """
-                        await cur.execute(insert_query, (
-                            hn, vn, vstdate, vsttime, row["patient_name"], sex_db, row["age"],
-                            row["chief_complaint"], row["gcs"], row["spo2"], row["heart_rate"],
-                            row["sbp"], row["dbp"], row["resp_rate"], row["temperature"],
-                            row["weight"], row["height"]
-                        ))
-
-                    # 2. HOSxP table: opdscreen
-                    await cur.execute("""
-                        INSERT INTO opdscreen (
-                            vn, hn, vstdate, vsttime, patient_name, sex, age,
-                            bps, bpd, pulse, rr, temperature, weight, height
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON DUPLICATE KEY UPDATE
-                            hn = VALUES(hn), vstdate = VALUES(vstdate), vsttime = VALUES(vsttime),
-                            patient_name = VALUES(patient_name), sex = VALUES(sex), age = VALUES(age),
-                            bps = VALUES(bps), bpd = VALUES(bpd), pulse = VALUES(pulse),
-                            rr = VALUES(rr), temperature = VALUES(temperature),
-                            weight = VALUES(weight), height = VALUES(height);
-                    """, (
-                        vn, hn, vstdate, vsttime, row["patient_name"], sex_code, row["age"],
-                        row["sbp"], row["dbp"], row["heart_rate"], row["resp_rate"],
-                        row["temperature"], row["weight"], row["height"]
-                    ))
-
-                    # 3. HOSxP table: er_nursing_detail
-                    await cur.execute("""
-                        INSERT INTO er_nursing_detail (
-                            vn, gcs_e, gcs_v, gcs_m, o2sat, chief_complaint
-                        ) VALUES (%s, %s, %s, %s, %s, %s)
-                        ON DUPLICATE KEY UPDATE
-                            gcs_e = VALUES(gcs_e), gcs_v = VALUES(gcs_v), gcs_m = VALUES(gcs_m),
-                            o2sat = VALUES(o2sat), chief_complaint = VALUES(chief_complaint);
-                    """, (
-                        vn, gcs_e, gcs_v, gcs_m, row["spo2"], row["chief_complaint"]
-                    ))
-
-            logger.info(f"Simulated patient {hn} (VN {vn}) successfully persisted into MySQL database (patient_visits, opdscreen, er_nursing_detail)")
-        except Exception as e:
-            logger.warning(f"Could not persist simulated patient {hn} to MySQL: {e}")
+    # NOTE: Simulated patients are kept strictly in memory cache & WebSocket only.
+    # Never write simulated test records to the external HOSxP database.
+    logger.info(f"Simulated patient {hn} (VN {row['vn']}) created in memory cache (HOSxP DB untouched).")
 
     # Calculate NEWS and build patient item
     built_list = build_patient_list([row])

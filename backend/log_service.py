@@ -15,11 +15,14 @@ os.makedirs(DATA_DIR, exist_ok=True)
 LOG_DB_PATH = os.path.join(DATA_DIR, "timestamp_logs.db")
 
 _lock = Lock()
+_summary_cache: Optional[Dict[str, Any]] = None
 
 TEST_LOG_MARKERS = ("TEST_HN_SYNC", "API_TEST_HN_999", "HN_SIM_001", "test_hn")
 
 COMPONENT_GROUPS: Dict[str, tuple] = {
     "SYNC": ("HOSxP_Sync", "Scheduler"),
+    "DATA_INTEGRITY": ("Data_Integrity", "HOSxP_DB"),
+    "CROSS_CHECK": ("Cross_Check", "Alert_UI", "Data_Integrity"),
     "CLINICAL": ("Clinical_Treatment", "Dashboard_Archive"),
     "DB": ("HOSxP_DB", "Failover_Buffer"),
     "ADMIN": ("Admin_DB_Insert", "Admin_Dashboard", "Admin"),
@@ -56,22 +59,7 @@ def init_log_db():
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ts_logs ON timestamp_logs(timestamp);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_level_logs ON timestamp_logs(level);")
-            conn.execute("""
-            DELETE FROM timestamp_logs
-            WHERE message LIKE '%TEST_HN_SYNC%'
-               OR message LIKE '%API_TEST_HN_999%'
-               OR message LIKE '%HN_SIM_001%'
-               OR LOWER(message) LIKE '%test_hn%'
-               OR COALESCE(details_json, '') LIKE '%TEST_HN_SYNC%'
-               OR COALESCE(details_json, '') LIKE '%API_TEST_HN_999%'
-               OR COALESCE(details_json, '') LIKE '%HN_SIM_001%'
-               OR LOWER(COALESCE(details_json, '')) LIKE '%test_hn%';
-            """)
-            conn.execute("""
-            UPDATE timestamp_logs
-            SET message = REPLACE(message, 'HN HN', 'HN ')
-            WHERE message LIKE '%HN HN%';
-            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_component_logs ON timestamp_logs(component);")
             conn.commit()
         except Exception as e:
             logger.error(f"Failed to init timestamp log DB: {e}")
@@ -129,6 +117,29 @@ def record_log(
             VALUES (?, ?, ?, ?, ?, ?);
             """, (ts_str, pid, lvl_formatted, component, message, details_str))
             conn.commit()
+            global _summary_cache
+            if _summary_cache is not None:
+                _summary_cache["total_logs"] = int(_summary_cache.get("total_logs", 0)) + 1
+                if lvl_formatted == "ERROR":
+                    _summary_cache["error_logs"] = int(_summary_cache.get("error_logs", 0)) + 1
+                elif lvl_formatted == "Warning":
+                    _summary_cache["warning_logs"] = int(_summary_cache.get("warning_logs", 0)) + 1
+                else:
+                    _summary_cache["note_logs"] = int(_summary_cache.get("note_logs", 0)) + 1
+                if component in ("Clinical_Treatment", "Dashboard_Archive"):
+                    _summary_cache["clinical_logs"] = int(_summary_cache.get("clinical_logs", 0)) + 1
+                elif component in ("HOSxP_Sync", "Scheduler"):
+                    _summary_cache["sync_logs"] = int(_summary_cache.get("sync_logs", 0)) + 1
+                if component in ("Data_Integrity", "HOSxP_DB"):
+                    _summary_cache["data_integrity_logs"] = int(_summary_cache.get("data_integrity_logs", 0)) + 1
+                if component in ("Cross_Check", "Alert_UI", "Data_Integrity"):
+                    _summary_cache["cross_check_logs"] = int(_summary_cache.get("cross_check_logs", 0)) + 1
+                _summary_cache["last_entry"] = {
+                    "timestamp": ts_str,
+                    "level": lvl_formatted,
+                    "component": component,
+                    "message": message,
+                }
             return {
                 "id": cur.lastrowid,
                 "timestamp": ts_str,
@@ -216,28 +227,32 @@ def get_logs(
 
 
 def get_log_summary() -> Dict[str, Any]:
-    """Summary of log database status and counts by severity and category."""
+    """Summary of log database status and counts by severity and category (in-memory cached, single-pass fallback)."""
+    global _summary_cache
     with _lock:
+        if _summary_cache is not None:
+            return dict(_summary_cache)
         conn = get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM timestamp_logs;")
-            total = cur.fetchone()[0]
+            # Covering-index-only GROUP BY queries (uses idx_level_logs & idx_component_logs without reading details_json blobs)
+            cur.execute("SELECT level, COUNT(*) FROM timestamp_logs GROUP BY level;")
+            level_counts = {str(r[0]): int(r[1] or 0) for r in cur.fetchall()}
+            total = sum(level_counts.values())
+            errors = level_counts.get("ERROR", 0)
+            warnings = level_counts.get("Warning", 0)
+            notes = level_counts.get("Note", 0)
 
-            cur.execute("SELECT COUNT(*) FROM timestamp_logs WHERE level = 'ERROR';")
-            errors = cur.fetchone()[0]
-
-            cur.execute("SELECT COUNT(*) FROM timestamp_logs WHERE level = 'Warning';")
-            warnings = cur.fetchone()[0]
-
-            cur.execute("SELECT COUNT(*) FROM timestamp_logs WHERE level = 'Note';")
-            notes = cur.fetchone()[0]
-
-            cur.execute("SELECT COUNT(*) FROM timestamp_logs WHERE component IN ('Clinical_Treatment', 'Dashboard_Archive');")
-            clinical_logs = cur.fetchone()[0]
-
-            cur.execute("SELECT COUNT(*) FROM timestamp_logs WHERE component IN ('HOSxP_Sync', 'Scheduler');")
-            sync_logs = cur.fetchone()[0]
+            cur.execute("SELECT component, COUNT(*) FROM timestamp_logs GROUP BY component;")
+            comp_counts = {str(r[0]): int(r[1] or 0) for r in cur.fetchall()}
+            clinical_logs = comp_counts.get("Clinical_Treatment", 0) + comp_counts.get("Dashboard_Archive", 0)
+            sync_logs = comp_counts.get("HOSxP_Sync", 0) + comp_counts.get("Scheduler", 0)
+            data_integrity_logs = comp_counts.get("Data_Integrity", 0) + comp_counts.get("HOSxP_DB", 0)
+            cross_check_logs = (
+                comp_counts.get("Cross_Check", 0)
+                + comp_counts.get("Alert_UI", 0)
+                + comp_counts.get("Data_Integrity", 0)
+            )
 
             cur.execute("SELECT timestamp, level, component, message FROM timestamp_logs ORDER BY id DESC LIMIT 1;")
             last_row = cur.fetchone()
@@ -251,16 +266,19 @@ def get_log_summary() -> Dict[str, Any]:
                     "message": last_row[3],
                 }
 
-            return {
+            _summary_cache = {
                 "total_logs": total,
                 "error_logs": errors,
                 "warning_logs": warnings,
                 "note_logs": notes,
                 "clinical_logs": clinical_logs,
                 "sync_logs": sync_logs,
+                "data_integrity_logs": data_integrity_logs,
+                "cross_check_logs": cross_check_logs,
                 "last_entry": last_entry,
                 "log_db_path": LOG_DB_PATH,
             }
+            return dict(_summary_cache)
         except Exception as e:
             logger.error(f"Failed to get log summary: {e}")
             return {
@@ -292,6 +310,19 @@ def clear_logs() -> int:
             except Exception:
                 pass
             conn.commit()
+            global _summary_cache
+            _summary_cache = {
+                "total_logs": 0,
+                "error_logs": 0,
+                "warning_logs": 0,
+                "note_logs": 0,
+                "clinical_logs": 0,
+                "sync_logs": 0,
+                "data_integrity_logs": 0,
+                "cross_check_logs": 0,
+                "last_entry": None,
+                "log_db_path": LOG_DB_PATH,
+            }
             return count
         except Exception as e:
             logger.error(f"Failed to clear timestamp_logs: {e}")

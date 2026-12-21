@@ -25,9 +25,15 @@ logger = logging.getLogger(__name__)
 # WebSocket Connection Manager
 # ---------------------------------------------------------------------------
 
+APP_STARTED_AT = datetime.now()
+APP_STARTED_MONO = time.monotonic()
+
+
 class ConnectionManager:
     def __init__(self):
         self.active_connections: List[WebSocket] = []
+        self.last_broadcast_at: Optional[str] = None
+        self.total_broadcasts: int = 0
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
@@ -40,6 +46,8 @@ class ConnectionManager:
         logger.info(f"Client disconnected. Total clients: {len(self.active_connections)}")
 
     async def broadcast(self, message: str):
+        self.last_broadcast_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        self.total_broadcasts += 1
         disconnected = []
         for connection in self.active_connections:
             try:
@@ -49,6 +57,13 @@ class ConnectionManager:
                 disconnected.append(connection)
         for conn in disconnected:
             self.disconnect(conn)
+
+    def get_ws_stats(self) -> Dict[str, Any]:
+        return {
+            "active_clients": len(self.active_connections),
+            "last_broadcast_at": self.last_broadcast_at,
+            "total_broadcasts": self.total_broadcasts,
+        }
 
 
 manager = ConnectionManager()
@@ -163,6 +178,469 @@ async def admin_cache_stats():
     return get_cache_stats()
 
 
+class ReliabilityCsvRequest(BaseModel):
+    csv_content: str
+    include_hosxp_fetch_benchmark: bool = True
+
+
+@app.get(
+    "/api/admin/reliability/template-csv",
+    tags=["Research & Reliability Testing"],
+    summary="ดาวน์โหลดไฟล์ Template CSV ตัวอย่าง 10 กรณีสำหรับทดสอบความเที่ยง (Reliability)",
+)
+async def reliability_template_csv_route():
+    from fastapi.responses import Response
+    from .reliability_service import TEMPLATE_RELIABILITY_CSV
+    return Response(
+        content="\ufeff" + TEMPLATE_RELIABILITY_CSV,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="rtsas-reliability-template.csv"'},
+    )
+
+
+@app.post(
+    "/api/admin/reliability/evaluate-csv",
+    tags=["Research & Reliability Testing"],
+    summary="ประมวลผลไฟล์ Mockup CSV เพื่อทดสอบความเที่ยง (Reliability) และวัดเวลา <= 10 วินาที (แยกส่วน 100%)",
+)
+async def reliability_evaluate_csv_route(payload: ReliabilityCsvRequest):
+    """
+    Strictly isolated, stateless NEWS 2012 reliability evaluation on uploaded CSV mockup data.
+    Never writes to live cache, rtsas_dashboard, timestamp_logs.db, WebSocket, or HOSxP.
+    Optionally measures live READ-ONLY HOSxP SELECT latency to prove Fetch + Calc <= 10s.
+    """
+    import aiomysql
+    from .reliability_service import evaluate_reliability_csv
+    from .scheduler import QUERY_HOSXP_ER_TODAY
+
+    hosxp_benchmark: Optional[Dict[str, Any]] = None
+    if payload.include_hosxp_fetch_benchmark:
+        if db_pool.pool:
+            try:
+                t_fetch = time.perf_counter()
+                async with db_pool.get_connection() as conn:
+                    async with conn.cursor(aiomysql.DictCursor) as cur:
+                        await cur.execute(QUERY_HOSXP_ER_TODAY)
+                        rows = await cur.fetchall()
+                fetch_ms = round((time.perf_counter() - t_fetch) * 1000, 3)
+                hosxp_benchmark = {
+                    "status": "connected",
+                    "fetch_duration_ms": fetch_ms,
+                    "row_count": len(rows),
+                }
+            except Exception as err:
+                hosxp_benchmark = {
+                    "status": f"error: {str(err)[:80]}",
+                    "fetch_duration_ms": None,
+                    "row_count": None,
+                }
+        else:
+            hosxp_benchmark = {
+                "status": "disconnected",
+                "fetch_duration_ms": None,
+                "row_count": None,
+            }
+
+    try:
+        result = await asyncio.to_thread(
+            evaluate_reliability_csv,
+            payload.csv_content,
+            hosxp_benchmark,
+        )
+        return JSONResponse(content=result)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Reliability CSV evaluation error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post(
+    "/api/admin/data-integrity/snapshot",
+    tags=["Data Integrity Audit"],
+    summary="บันทึก Data Integrity Audit Snapshot จาก HOSxP ปัจจุบันทั้งหมดและส่งคืนข้อมูลสำหรับ Export CSV",
+)
+async def create_data_integrity_snapshot_route():
+    """
+    Execute a strictly READ-ONLY SELECT against HOSxP for today's ER patients,
+    evaluate all 4 Data Integrity dimensions (fetch timing, raw pulled values,
+    completeness status, connection & data quality anomalies), record one structured
+    snapshot audit entry in timestamp_logs.db, and return all patient records for CSV export.
+    """
+    import aiomysql
+    from .scheduler import QUERY_HOSXP_ER_TODAY, QUERY_HOSXP_ER_FALLBACK
+    from .treatment_service import get_all_treatment_statuses
+    from .data_integrity_service import (
+        SOURCE_TABLES_LABEL,
+        SLA_FETCH_LIMIT_MS,
+        build_audit_snapshot_payload,
+    )
+    from .log_service import record_log
+
+    enable_fallback = getattr(settings, "ENABLE_DATE_FALLBACK", False)
+    query_er = QUERY_HOSXP_ER_FALLBACK if enable_fallback else QUERY_HOSXP_ER_TODAY
+
+    if not db_pool.pool:
+        ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        await asyncio.to_thread(
+            record_log,
+            "ERROR",
+            "Data Integrity Audit Snapshot ล้มเหลว: ไม่สามารถเชื่อมต่อฐานข้อมูล HOSxP ได้ (DB_DISCONNECTED)",
+            "Data_Integrity",
+            {
+                "event": "data_integrity_audit_snapshot",
+                "fetch_metadata": {
+                    "fetched_at": ts_now,
+                    "fetch_duration_ms": 0.0,
+                    "within_10s_sla": True,
+                    "connection_status": "DISCONNECTED",
+                    "source_tables": SOURCE_TABLES_LABEL,
+                },
+                "anomalies": ["DB_DISCONNECTED"],
+                "anomaly_details": ["ฐานข้อมูล HOSxP ไม่ได้เชื่อมต่อขณะสั่งบันทึก Audit Snapshot"],
+                "has_anomaly": True,
+            },
+        )
+        raise HTTPException(status_code=503, detail="ไม่สามารถเชื่อมต่อฐานข้อมูล HOSxP ได้ในขณะนี้ (DB_DISCONNECTED)")
+
+    t_fetch = time.perf_counter()
+    try:
+        async with db_pool.get_connection() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(query_er)
+                raw_rows = await cur.fetchall()
+        fetch_duration_ms = round((time.perf_counter() - t_fetch) * 1000, 2)
+        fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    except Exception as err:
+        fetch_duration_ms = round((time.perf_counter() - t_fetch) * 1000, 2)
+        fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        await asyncio.to_thread(
+            record_log,
+            "ERROR",
+            f"Data Integrity Audit Snapshot ล้มเหลวระหว่าง Query HOSxP: {str(err)[:120]}",
+            "Data_Integrity",
+            {
+                "event": "data_integrity_audit_snapshot",
+                "fetch_metadata": {
+                    "fetched_at": fetched_at,
+                    "fetch_duration_ms": fetch_duration_ms,
+                    "within_10s_sla": fetch_duration_ms <= SLA_FETCH_LIMIT_MS,
+                    "connection_status": "QUERY_ERROR",
+                    "source_tables": SOURCE_TABLES_LABEL,
+                },
+                "anomalies": ["QUERY_ERROR"],
+                "anomaly_details": [f"เกิดข้อผิดพลาดระหว่างดึงข้อมูล HOSxP: {str(err)[:160]}"],
+                "has_anomaly": True,
+            },
+        )
+        raise HTTPException(status_code=500, detail=f"เกิดข้อผิดพลาดระหว่างดึงข้อมูล HOSxP: {str(err)[:160]}")
+
+    rows = [dict(r) for r in raw_rows]
+    treatment_statuses = await get_all_treatment_statuses()
+    snapshot = await asyncio.to_thread(
+        build_audit_snapshot_payload,
+        rows,
+        treatment_statuses,
+        fetched_at,
+        fetch_duration_ms,
+        "CONNECTED",
+        SOURCE_TABLES_LABEL,
+    )
+
+    summary = snapshot["summary"]
+    snapshot_anomalies = list(summary.get("anomaly_counts", {}).keys())
+    has_any_anomaly = bool(summary.get("anomaly_count", 0) > 0 or not snapshot["within_10s_sla"])
+    sla_text = "ผ่านเกณฑ์ ≤10s" if snapshot["within_10s_sla"] else "เกินเกณฑ์ >10s"
+    msg = (
+        f"Data Integrity Audit Snapshot ({snapshot['snapshot_id']}): "
+        f"ดึงข้อมูลผู้ป่วย ER {summary['total_patients']} ราย ใน {fetch_duration_ms:.1f}ms ({sla_text}) | "
+        f"ครบถ้วน {summary['complete_count']} · รอ AVPU/O₂ {summary['incomplete_pending_avpu_o2_count']} · "
+        f"ขาดสัญญาณชีพ {summary['incomplete_missing_vitals_count']} (ระงับคำนวณ {summary['calculation_blocked_count']}) · "
+        f"พบเหตุผิดปกติ {summary['anomaly_count']} ราย"
+    )
+
+    await asyncio.to_thread(
+        record_log,
+        "Warning" if has_any_anomaly else "Note",
+        msg,
+        "Data_Integrity",
+        {
+            "event": "data_integrity_audit_snapshot",
+            "snapshot_id": snapshot["snapshot_id"],
+            "fetch_metadata": {
+                "fetched_at": snapshot["fetched_at"],
+                "fetch_duration_ms": snapshot["fetch_duration_ms"],
+                "within_10s_sla": snapshot["within_10s_sla"],
+                "connection_status": snapshot["connection_status"],
+                "source_tables": snapshot["source_tables"],
+            },
+            "summary": summary,
+            "anomalies": snapshot_anomalies,
+            "has_anomaly": has_any_anomaly,
+            "sample_hns": [r["pulled_data"]["hn"] for r in snapshot["records"][:20]],
+        },
+    )
+
+    return JSONResponse(content=snapshot)
+
+
+# ---------------------------------------------------------------------------
+# Monitoring Console (3-Tier Health) & Real-Time + 4-Level Research Cross-Check
+# ---------------------------------------------------------------------------
+
+async def _ping_async_pool(pool_obj, label: str) -> Dict[str, Any]:
+    if not pool_obj or not getattr(pool_obj, "pool", None):
+        return {"name": label, "status": "disconnected", "connected": False, "latency_ms": None}
+    t0 = time.perf_counter()
+    try:
+        async with pool_obj.get_connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT 1")
+                await cur.fetchone()
+        return {
+            "name": label,
+            "status": "connected",
+            "connected": True,
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+    except Exception as err:
+        return {
+            "name": label,
+            "status": f"error: {str(err)[:80]}",
+            "connected": False,
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+
+
+def _ping_auth_db_sync() -> Dict[str, Any]:
+    from sqlalchemy import text
+    t0 = time.perf_counter()
+    try:
+        with auth_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {
+            "name": "rtsas_auth",
+            "status": "connected",
+            "connected": True,
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+    except Exception as err:
+        return {
+            "name": "rtsas_auth",
+            "status": f"error: {str(err)[:80]}",
+            "connected": False,
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+
+
+@app.get(
+    "/api/admin/monitoring/console",
+    tags=["Monitoring Console & Cross-Check"],
+    summary="ดึงสถานะระบบครบ 3 ชั้น (HIS/DB ↔ API/Scheduler ↔ Alert/WebSocket) และผล Real-Time Cross-Check ล่าสุด",
+)
+async def get_monitoring_console_route():
+    from .scheduler import get_cache_stats, get_last_fetch_meta, get_scheduler_stats
+    from .log_service import get_log_summary
+    from .monitoring_crosscheck_service import get_latest_crosscheck_state
+
+    hosxp_ping, dash_ping, auth_ping, log_summary = await asyncio.gather(
+        _ping_async_pool(db_pool, "HOSxP_MySQL"),
+        _ping_async_pool(dashboard_pool, "rtsas_dashboard"),
+        asyncio.to_thread(_ping_auth_db_sync),
+        asyncio.to_thread(get_log_summary),
+    )
+
+    hosxp_ping["host"] = settings.DB_HOST
+    hosxp_ping["port"] = settings.DB_PORT
+    hosxp_ping["database"] = settings.DB_NAME
+    hosxp_ping["read_only"] = True
+
+    sched_stats = get_scheduler_stats()
+    fetch_meta = get_last_fetch_meta()
+    ws_stats = manager.get_ws_stats()
+    cache_stats = get_cache_stats()
+    xc_state = get_latest_crosscheck_state()
+
+    uptime_seconds = max(0, int(time.monotonic() - APP_STARTED_MONO))
+
+    return JSONResponse(
+        content={
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "tier1_databases": {
+                "hosxp": hosxp_ping,
+                "auth_db": auth_ping,
+                "dashboard_db": dash_ping,
+                "log_db": {
+                    "name": "timestamp_logs.db",
+                    "status": "connected",
+                    "connected": True,
+                    "total_logs": log_summary.get("total_logs", 0),
+                    "error_logs": log_summary.get("error_logs", 0),
+                    "warning_logs": log_summary.get("warning_logs", 0),
+                    "cross_check_logs": log_summary.get("cross_check_logs", 0),
+                },
+            },
+            "tier2_api_scheduler": {
+                "status": "healthy" if hosxp_ping["connected"] else "degraded",
+                "started_at": APP_STARTED_AT.strftime("%Y-%m-%d %H:%M:%S"),
+                "uptime_seconds": uptime_seconds,
+                "poll_interval_seconds": 10,
+                "poll_count": sched_stats.get("poll_count", 0),
+                "success_count": sched_stats.get("success_count", 0),
+                "error_count": sched_stats.get("error_count", 0),
+                "last_poll_at": sched_stats.get("last_poll_at"),
+                "last_error_message": sched_stats.get("last_error_message"),
+                "last_fetch_duration_ms": fetch_meta.get("fetch_duration_ms", 0.0),
+                "within_10s_sla": float(fetch_meta.get("fetch_duration_ms", 0.0) or 0.0) <= 10_000.0,
+                "cache": cache_stats,
+            },
+            "tier3_alert_channel": {
+                "status": "connected" if ws_stats["active_clients"] > 0 else "standby",
+                **ws_stats,
+            },
+            "realtime_crosscheck": xc_state,
+        }
+    )
+
+
+@app.post(
+    "/api/admin/monitoring/crosscheck-snapshot",
+    tags=["Monitoring Console & Cross-Check"],
+    summary="รัน Real-Time Cross-Check สดจาก HOSxP (READ-ONLY) บันทึก Snapshot Log และส่งคืนข้อมูลสำหรับ Export CSV",
+)
+async def create_monitoring_crosscheck_snapshot_route():
+    import aiomysql
+    from .scheduler import QUERY_HOSXP_ER_TODAY, QUERY_HOSXP_ER_FALLBACK, get_patients_cache, build_patient_list
+    from .treatment_service import get_all_treatment_statuses
+    from .data_integrity_service import SOURCE_TABLES_LABEL
+    from .monitoring_crosscheck_service import run_realtime_crosscheck, record_crosscheck_snapshot_log
+
+    if not db_pool.pool:
+        raise HTTPException(status_code=503, detail="ไม่สามารถเชื่อมต่อฐานข้อมูล HOSxP ได้ในขณะนี้ (DB_DISCONNECTED)")
+
+    enable_fallback = getattr(settings, "ENABLE_DATE_FALLBACK", False)
+    query_er = QUERY_HOSXP_ER_FALLBACK if enable_fallback else QUERY_HOSXP_ER_TODAY
+
+    t_fetch = time.perf_counter()
+    try:
+        async with db_pool.get_connection() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(query_er)
+                raw_rows = [dict(r) for r in await cur.fetchall()]
+        fetch_ms = round((time.perf_counter() - t_fetch) * 1000, 2)
+        fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"เกิดข้อผิดพลาดระหว่าง Query HOSxP: {str(err)[:160]}")
+
+    treatment_statuses = await get_all_treatment_statuses()
+    built_patients = get_patients_cache() or build_patient_list(raw_rows, treatment_statuses)
+
+    state = await asyncio.to_thread(
+        run_realtime_crosscheck,
+        raw_rows,
+        built_patients,
+        treatment_statuses,
+        {
+            "fetched_at": fetched_at,
+            "fetch_duration_ms": fetch_ms,
+            "connection_status": "CONNECTED",
+            "source_tables": SOURCE_TABLES_LABEL,
+        },
+        len(manager.active_connections),
+        False,
+    )
+    snapshot = await asyncio.to_thread(record_crosscheck_snapshot_log, state)
+    return JSONResponse(content=snapshot)
+
+
+class ResearchCrossCheckRequest(BaseModel):
+    csv_content: str
+    alert_threshold: int = 5
+
+
+@app.get(
+    "/api/admin/crosscheck/template-csv",
+    tags=["Monitoring Console & Cross-Check"],
+    summary="ดาวน์โหลดไฟล์ Template CSV ตัวอย่างสำหรับ Score & Clinical Cross-Check (12 กรณี)",
+)
+async def crosscheck_template_csv_route():
+    from fastapi.responses import Response
+    from .research_crosscheck_service import TEMPLATE_RESEARCH_CROSSCHECK_CSV
+    return Response(
+        content="\ufeff" + TEMPLATE_RESEARCH_CROSSCHECK_CSV,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="rtsas-research-crosscheck-template.csv"'},
+    )
+
+
+@app.post(
+    "/api/admin/crosscheck/evaluate-csv",
+    tags=["Monitoring Console & Cross-Check"],
+    summary="วิเคราะห์ Score Cross-Check (Agreement, MAE, Weighted Kappa) และ Clinical Cross-Check (Confusion Matrix + 95% CI) แบบ Stateless",
+)
+async def crosscheck_evaluate_csv_route(payload: ResearchCrossCheckRequest):
+    from .research_crosscheck_service import evaluate_research_crosscheck_csv
+    try:
+        result = await asyncio.to_thread(
+            evaluate_research_crosscheck_csv,
+            payload.csv_content,
+            payload.alert_threshold,
+        )
+        return JSONResponse(content=result)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as err:
+        logger.error(f"Research cross-check evaluation error: {err}")
+        raise HTTPException(status_code=500, detail=str(err))
+
+
+@app.get(
+    "/api/admin/crosscheck/interventions",
+    tags=["Monitoring Console & Cross-Check"],
+    summary="ดึงข้อมูลเวลาการดำเนินการ Sepsis Bundle (READ-ONLY จาก rtsas_dashboard) สำหรับ Intervention Cross-Check",
+)
+async def crosscheck_interventions_route(limit: int = 200):
+    import aiomysql
+    from .research_crosscheck_service import build_intervention_crosscheck_records
+
+    active_rows: List[Dict[str, Any]] = []
+    archived_rows: List[Dict[str, Any]] = []
+
+    if dashboard_pool.pool:
+        try:
+            async with dashboard_pool.get_connection() as conn:
+                async with conn.cursor(aiomysql.DictCursor) as cur:
+                    await cur.execute(
+                        "SELECT hn, vn, acknowledged_at, doctor_confirmed, countdown_started_at, "
+                        "treatment_completed, treatment_completed_at, sepsis_ruled_out, "
+                        "checklist_json, assessment_schedule_json, timeline_json "
+                        "FROM patient_treatment_status ORDER BY updated_at DESC LIMIT %s",
+                        (limit,),
+                    )
+                    active_rows = [dict(r) for r in await cur.fetchall()]
+                    await cur.execute(
+                        "SELECT hn, vn, arrival_date, arrival_time, news_score, acknowledged_at, "
+                        "doctor_confirmed, countdown_started_at, treatment_completed, "
+                        "treatment_completed_at, sepsis_ruled_out, checklist_json, "
+                        "timeline_json, outcome_label "
+                        "FROM treated_patient_archive ORDER BY id DESC LIMIT %s",
+                        (limit,),
+                    )
+                    archived_rows = [dict(r) for r in await cur.fetchall()]
+        except Exception as err:
+            logger.error(f"Failed to query intervention cross-check records: {err}")
+            raise HTTPException(status_code=500, detail=str(err))
+
+    records = await asyncio.to_thread(build_intervention_crosscheck_records, active_rows, archived_rows)
+    return JSONResponse(
+        content={
+            "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "count": len(records),
+            "records": records,
+        }
+    )
+
+
 class ClearCacheRequest(BaseModel):
     preserve_hns: Optional[List[str]] = None
 
@@ -186,6 +664,68 @@ async def admin_clear_cache(
     result = clear_cache(preserve_hns=preserve_hns)
     logger.info(f"Cache cleared via admin API (preserved HNs: {preserve_hns})")
     return {"success": True, **result}
+
+
+@app.post(
+    "/api/admin/reset-and-reload-today",
+    tags=["System Reset & Maintenance"],
+    summary="เคลียร์ผู้ป่วยหน้าเว็บทั้งหมดแล้วดึงข้อมูลผู้ป่วย ER วันนี้จาก HOSxP ใหม่ทั้งหมด"
+)
+async def admin_reset_and_reload_today():
+    """
+    Clear all active working treatment statuses & memory caches, broadcast MIDNIGHT_RESET
+    to clear open web clients, then re-fetch all of today's ER patients fresh from HOSxP.
+    Preserves treated_patient_archive and never writes to HOSxP.
+    """
+    from datetime import date
+    from .scheduler import clear_cache, process_vitals, get_patients_cache
+    from .treatment_service import clear_all_working_treatment_statuses
+    from .log_service import record_log
+
+    today_str = str(date.today())
+    cleared_db_hns = await clear_all_working_treatment_statuses()
+    cache_stats = clear_cache(preserve_hns=None)
+
+    # Notify all connected web browsers to clear their local patient list & state immediately
+    await broadcast_message(json.dumps({
+        "type": "MIDNIGHT_RESET",
+        "date": today_str,
+        "cleared_hns": cleared_db_hns,
+    }))
+    if cleared_db_hns:
+        await broadcast_message(json.dumps({
+            "type": "TREATMENT_STATUS_UPDATE",
+            "action": "clear_treated",
+            "cleared_hns": cleared_db_hns,
+        }))
+
+    # Re-fetch today's ER patients fresh from HOSxP (strictly READ-ONLY)
+    await process_vitals(force_log=True, trigger="manual_refresh")
+    fresh_patients = get_patients_cache()
+
+    try:
+        record_log(
+            level="Note",
+            message=f"ล้างข้อมูลหน้าเว็บและดึงข้อมูลผู้ป่วย ER วันนี้ ({today_str}) ใหม่ทั้งหมดเรียบร้อย ({len(fresh_patients)} ราย)",
+            component="Scheduler",
+            details={
+                "event": "manual_reset_and_reload_today",
+                "date": today_str,
+                "cleared_db_hns": cleared_db_hns,
+                "cleared_cached_patients": cache_stats.get("cleared_patients", 0),
+                "reloaded_patients_count": len(fresh_patients),
+            },
+        )
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "date": today_str,
+        "cleared_status_rows": len(cleared_db_hns),
+        "cleared_cached_patients": cache_stats.get("cleared_patients", 0),
+        "reloaded_patients_count": len(fresh_patients),
+    }
 
 
 @app.get("/api/admin/db-status")
@@ -293,9 +833,9 @@ async def reconnect_db_route():
     summary="ลบ System Diagnostic Logs ด้วย DELETE Method"
 )
 async def clear_logs_route():
-    """Clear all system logs."""
+    """Clear all system logs (offloaded off event loop)."""
     from .log_service import clear_logs
-    cleared = clear_logs()
+    cleared = await asyncio.to_thread(clear_logs)
     logger.info(f"Admin Action: Cleared {cleared} diagnostic log entries.")
     return {"success": True, "cleared_count": cleared}
 
@@ -449,10 +989,10 @@ async def get_logs_route(
     component: Optional[str] = None,
     search: Optional[str] = None,
 ):
-    """Return database and service timestamp logs with severity, category, and search filtering."""
+    """Return database and service timestamp logs with severity, category, and search filtering (non-blocking)."""
     from .log_service import get_logs, get_log_summary
-    logs = get_logs(limit=limit, level=level, component=component, search=search)
-    summary = get_log_summary()
+    logs = await asyncio.to_thread(get_logs, limit=limit, level=level, component=component, search=search)
+    summary = await asyncio.to_thread(get_log_summary)
     return JSONResponse(content={"logs": logs, "count": len(logs), "summary": summary})
 
 
@@ -466,9 +1006,19 @@ class ClientLogEventRequest(BaseModel):
 @app.post("/api/logs/event")
 @app.post("/api/system/logs")
 async def post_client_log_event(payload: ClientLogEventRequest):
-    """Record a client/UI button action into the centralized SQLite timestamp_logs database."""
+    """Record a client/UI button action into the centralized SQLite timestamp_logs database (non-blocking)."""
     from .log_service import record_log
-    entry = record_log(
+
+    # Reconcile frontend 'alert_displayed_to_user' receipts into Real-Time Cross-Check (in-memory O(1))
+    if isinstance(payload.details, dict) and payload.details.get("event") == "alert_displayed_to_user":
+        try:
+            from .monitoring_crosscheck_service import record_alert_display_receipt
+            record_alert_display_receipt(payload.details)
+        except Exception:
+            pass
+
+    entry = await asyncio.to_thread(
+        record_log,
         level=payload.level,
         message=payload.message,
         component=payload.component,
@@ -489,23 +1039,22 @@ async def get_patients(refresh: bool = False):
     if refresh:
         await process_vitals()
 
-    from .treatment_service import get_all_treatment_statuses, get_active_treating_hns
+    from .treatment_service import get_all_treatment_statuses, resolve_treatment_status_for_visit
     treatment_statuses = await get_all_treatment_statuses()
 
     # If cache is empty (e.g., first request before scheduler ran), fetch immediately
     cache = get_patients_cache()
     if not cache:
-        active_hns = await get_active_treating_hns()
-        rows = await fetch_vitals_from_db(active_hns=active_hns)
+        rows = await fetch_vitals_from_db()
         cache = build_patient_list(rows, treatment_statuses)
 
     # Sort by NEWS score descending
     sorted_patients = sorted(cache, key=lambda p: p.get("news_result", {}).get("totalScore", 0), reverse=True)
 
-    # Attach centralized treatment_status from MySQL
+    # Attach centralized treatment_status from MySQL (visit-scoped by HN + VN)
     for p in sorted_patients:
         hn = str(p.get("hn", ""))
-        p["treatment_status"] = treatment_statuses.get(hn)
+        p["treatment_status"] = resolve_treatment_status_for_visit(treatment_statuses, hn, p.get("vn"))
 
     return JSONResponse(content={"patients": sorted_patients, "count": len(sorted_patients)})
 
@@ -521,15 +1070,52 @@ async def get_patient(hn: str):
     patient = next((p for p in cache if p.get("hn") == hn), None)
     archive_t_status = None
 
-    if patient is None:
+    # Fallback 1: Check HOSxP ER tables (er_regist + ovst + opdscreen + er_nursing_detail + vn_stat + patient)
+    if patient is None and db_pool.pool:
         try:
             async with db_pool.get_connection() as conn:
                 cur = await conn.cursor(aiomysql.DictCursor)
                 await cur.execute(
-                    "SELECT id, vstdate, vsttime, hn, vn, NULL AS patient_name, sex, age, chief_complaint, "
-                    "gcs, spo2, heart_rate, sbp, dbp, resp_rate, temperature, weight, height, created_at "
-                    "FROM patient_visits WHERE hn = %s ORDER BY vstdate DESC, vsttime DESC LIMIT 1",
-                    (hn,)
+                    """
+                    SELECT
+                        ov.hn AS hn,
+                        ov.vn AS vn,
+                        COALESCE(r.vstdate, ov.vstdate) AS vstdate,
+                        COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) AS vsttime,
+                        NULL AS patient_name,
+                        COALESCE(v.sex, p.sex) AS sex,
+                        COALESCE(v.age_y, TIMESTAMPDIFF(YEAR, p.birthday, ov.vstdate)) AS age,
+                        NULLIF(TRIM(COALESCE(NULLIF(TRIM(o.cc), ''), r.er_list)), '') AS chief_complaint,
+                        COALESCE(
+                            NULLIF(e.gcs, 0),
+                            NULLIF(CAST(COALESCE(e.gcs_e, 0) + COALESCE(e.gcs_v, 0) + COALESCE(e.gcs_m, 0) AS SIGNED), 0)
+                        ) AS gcs,
+                        COALESCE(NULLIF(e.o2sat, 0), NULLIF(o.spo2, 0), NULLIF(o.o2sat, 0)) AS spo2,
+                        COALESCE(NULLIF(o.pulse, 0), NULLIF(o.hr, 0)) AS heart_rate,
+                        NULLIF(o.bps, 0) AS sbp,
+                        NULLIF(o.bpd, 0) AS dbp,
+                        NULLIF(o.rr, 0) AS resp_rate,
+                        NULLIF(o.temperature, 0) AS temperature,
+                        NULLIF(o.bw, 0) AS weight,
+                        NULLIF(o.height, 0) AS height,
+                        CASE
+                            WHEN r.has_oxygen_ventilator IN ('Y', '1') THEN 1
+                            WHEN r.has_oxygen_ventilator IN ('N', '0') THEN 0
+                            ELSE NULL
+                        END AS supplemental_oxygen
+                    FROM ovst ov
+                    LEFT JOIN er_regist r ON r.vn = ov.vn
+                    LEFT JOIN opdscreen o ON o.vn = ov.vn
+                    LEFT JOIN er_nursing_detail e ON e.vn = ov.vn
+                    LEFT JOIN vn_stat v ON v.vn = ov.vn
+                    LEFT JOIN patient p ON p.hn = ov.hn
+                    WHERE ov.hn = %s
+                      AND ov.vstdate <= CURDATE()
+                      AND (r.vn IS NOT NULL OR e.vn IS NOT NULL OR ov.main_dep = '001' OR ov.cur_dep = '001')
+                    ORDER BY COALESCE(r.vstdate, ov.vstdate) DESC, COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) DESC, ov.vn DESC
+                    LIMIT 1
+                    """,
+                    (hn,),
                 )
                 row = await cur.fetchone()
                 if row:
@@ -537,7 +1123,7 @@ async def get_patient(hn: str):
                     if built:
                         patient = built[0]
         except Exception as e:
-            logger.error(f"Error fetching historical patient {hn} from patient_visits: {e}")
+            logger.error(f"Error fetching ER patient {hn} from HOSxP: {e}")
 
     # Fallback 2: Check treated_patient_archive in dashboard_pool
     if patient is None:
@@ -578,35 +1164,11 @@ async def get_patient(hn: str):
         except Exception as e:
             logger.error(f"Error fetching archived patient {hn} from dashboard DB: {e}")
 
-    # Fallback 3: Check opdscreen in db_pool
-    if patient is None:
-        try:
-            async with db_pool.get_connection() as conn:
-                cur = await conn.cursor(aiomysql.DictCursor)
-                await cur.execute(
-                    "SELECT o.hn, o.vn, o.vstdate, o.vsttime, "
-                    "o.bpd AS dbp, o.bps AS sbp, o.pulse AS heart_rate, o.rr AS resp_rate, "
-                    "o.temperature, o.spo2, o.cc AS chief_complaint, "
-                    "o.bw AS weight, o.height AS height, "
-                    "(e.gcs_e + e.gcs_v + e.gcs_m) AS gcs "
-                    "FROM opdscreen o "
-                    "LEFT JOIN er_nursing_detail e ON e.vn = o.vn "
-                    "WHERE o.hn = %s ORDER BY o.vstdate DESC, o.vsttime DESC LIMIT 1",
-                    (hn,)
-                )
-                opd_row = await cur.fetchone()
-                if opd_row:
-                    built = build_patient_list([opd_row])
-                    if built:
-                        patient = built[0]
-        except Exception as e:
-            logger.error(f"Error fetching opdscreen patient {hn} from DB: {e}")
-
     if patient is None:
         return JSONResponse(status_code=404, content={"detail": f"Patient HN={hn} not found"})
 
     patient_copy = dict(patient)
-    current_status = await get_treatment_status(hn)
+    current_status = await get_treatment_status(hn, vn=patient_copy.get("vn"))
     if (not current_status or (not current_status.get("treatment_completed") and not current_status.get("sepsis_ruled_out"))) and archive_t_status:
         patient_copy["treatment_status"] = archive_t_status
     else:
@@ -625,16 +1187,48 @@ async def get_patient_timeline_route(hn: str):
 
     visit = None
     try:
-        async with db_pool.get_connection() as conn:
-            cur = await conn.cursor(aiomysql.DictCursor)
-            await cur.execute(
-                "SELECT vstdate, vsttime, chief_complaint, sbp, dbp, heart_rate, resp_rate, temperature, spo2 "
-                "FROM patient_visits WHERE hn = %s ORDER BY vstdate DESC, vsttime DESC LIMIT 1",
-                (hn,)
-            )
-            visit = await cur.fetchone()
-    except Exception as e:
-        logger.error(f"Error fetching visit for timeline {hn}: {e}")
+        from .scheduler import get_patients_cache
+        cached_p = next((p for p in get_patients_cache() if str(p.get("hn", "")).strip() == hn), None)
+        if cached_p:
+            visit = dict(cached_p)
+    except Exception:
+        pass
+
+    if visit is None and db_pool.pool:
+        try:
+            async with db_pool.get_connection() as conn:
+                cur = await conn.cursor(aiomysql.DictCursor)
+                await cur.execute(
+                    """
+                    SELECT
+                        COALESCE(r.vstdate, ov.vstdate) AS vstdate,
+                        COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) AS vsttime,
+                        NULLIF(TRIM(COALESCE(NULLIF(TRIM(o.cc), ''), r.er_list)), '') AS chief_complaint,
+                        NULLIF(o.bps, 0) AS sbp,
+                        NULLIF(o.bpd, 0) AS dbp,
+                        COALESCE(NULLIF(o.pulse, 0), NULLIF(o.hr, 0)) AS heart_rate,
+                        NULLIF(o.rr, 0) AS resp_rate,
+                        NULLIF(o.temperature, 0) AS temperature,
+                        COALESCE(NULLIF(e.o2sat, 0), NULLIF(o.spo2, 0), NULLIF(o.o2sat, 0)) AS spo2,
+                        COALESCE(
+                            NULLIF(e.gcs, 0),
+                            NULLIF(CAST(COALESCE(e.gcs_e, 0) + COALESCE(e.gcs_v, 0) + COALESCE(e.gcs_m, 0) AS SIGNED), 0)
+                        ) AS gcs
+                    FROM ovst ov
+                    LEFT JOIN er_regist r ON r.vn = ov.vn
+                    LEFT JOIN opdscreen o ON o.vn = ov.vn
+                    LEFT JOIN er_nursing_detail e ON e.vn = ov.vn
+                    WHERE ov.hn = %s
+                      AND ov.vstdate <= CURDATE()
+                      AND (r.vn IS NOT NULL OR e.vn IS NOT NULL OR ov.main_dep = '001' OR ov.cur_dep = '001')
+                    ORDER BY COALESCE(r.vstdate, ov.vstdate) DESC, COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) DESC, ov.vn DESC
+                    LIMIT 1
+                    """,
+                    (hn,),
+                )
+                visit = await cur.fetchone()
+        except Exception as e:
+            logger.error(f"Error fetching ER visit for timeline {hn}: {e}")
 
     # Fallback to treated_patient_archive if visit not in patient_visits
     if visit is None:
@@ -684,14 +1278,23 @@ async def get_patient_timeline_route(hn: str):
             "actor": "ระบบ",
         })
 
-        # Calculate NEWS score from visit vitals
-        from .services import calculate_news_from_row
-        news_res = calculate_news_from_row(visit)
+        # Calculate NEWS score & parameter breakdown from visit vitals (incorporating saved AVPU / O2 if present)
+        from .services import calculate_news_from_row, format_news_breakdown_summary
+        calc_visit = dict(visit)
+        if t_status:
+            if t_status.get("assessed_avpu") is not None:
+                calc_visit["assessed_avpu"] = t_status.get("assessed_avpu")
+            if t_status.get("avpu_status") is not None:
+                calc_visit["avpu_status"] = t_status.get("avpu_status")
+            if t_status.get("supplemental_oxygen") is not None:
+                calc_visit["supplemental_oxygen"] = t_status.get("supplemental_oxygen")
+        news_res = calculate_news_from_row(calc_visit)
         news_score = news_res.totalScore
+        breakdown_summary = format_news_breakdown_summary(news_res)
         events.append({
             "id": f"news_{hn}",
             "timestamp": arrival_iso,
-            "actionText": f"🧮 ระบบคำนวณ NEWS Score = {news_score} ",
+            "actionText": f"🧮 ระบบคำนวณ NEWS Score = {news_score}" + (f" {breakdown_summary}" if breakdown_summary else ""),
             "color": "red" if news_score >= 5 else "orange" if news_score >= 1 else "green",
             "actor": "ระบบ RTSAS",
         })
@@ -799,6 +1402,7 @@ class RuleOutRequest(BaseModel):
 class ChecklistRequest(BaseModel):
     hn: str
     checklist_json: str
+    timeline_json: Optional[str] = None
 
 class DoctorConfirmRequest(BaseModel):
     hn: str
@@ -816,6 +1420,27 @@ class AVPUAssessmentRequest(BaseModel):
 class SupplementalOxygenRequest(BaseModel):
     hn: str
     supplemental_oxygen: bool
+    vn: Optional[str] = None
+
+class ChecklistItemPatchRequest(BaseModel):
+    hn: str
+    item_id: str
+    status: str
+    completed_at: Optional[str] = None
+    completed_by: Optional[str] = None
+    input_value: Optional[str] = None
+    vn: Optional[str] = None
+    fallback_checklist_json: Optional[str] = None
+    timeline_json: Optional[str] = None
+
+class AssessmentSyncRequest(BaseModel):
+    hn: str
+    vn: Optional[str] = None
+    assessment_schedule_json: Optional[str] = None
+    timeline_json: Optional[str] = None
+
+class DismissSingleParamRequest(BaseModel):
+    hn: str
     vn: Optional[str] = None
 
 @app.get("/api/treatment-status")
@@ -902,7 +1527,7 @@ async def rule_out_route(body: RuleOutRequest):
 @app.post("/api/treatment-status/checklist")
 async def checklist_route(body: ChecklistRequest):
     from .treatment_service import update_checklist_json
-    status = await update_checklist_json(body.hn, body.checklist_json)
+    status = await update_checklist_json(body.hn, body.checklist_json, getattr(body, "timeline_json", None))
     # Broadcast to all open browsers/tabs in real time!
     await broadcast_message(json.dumps({
         "type": "TREATMENT_STATUS_UPDATE",
@@ -910,6 +1535,61 @@ async def checklist_route(body: ChecklistRequest):
         "data": status
     }))
     return JSONResponse(content={"status": "saved", "data": status})
+
+
+@app.patch("/api/treatment-status/checklist-item")
+async def checklist_item_patch_route(body: ChecklistItemPatchRequest):
+    """REQ-02: Atomic item-level checklist update to prevent multi-device Last-Write-Wins race conditions."""
+    from .treatment_service import patch_checklist_item
+    status = await patch_checklist_item(
+        hn=body.hn,
+        item_id=body.item_id,
+        status_val=body.status,
+        completed_at=body.completed_at,
+        completed_by=body.completed_by,
+        input_value=body.input_value,
+        vn=body.vn,
+        fallback_checklist_json=body.fallback_checklist_json,
+        timeline_json=body.timeline_json,
+    )
+    await broadcast_message(json.dumps({
+        "type": "TREATMENT_STATUS_UPDATE",
+        "action": "checklist",
+        "data": status
+    }))
+    return JSONResponse(content={"status": "saved", "data": status})
+
+
+@app.post("/api/treatment-status/assessment")
+async def assessment_sync_route(body: AssessmentSyncRequest):
+    """REQ-02: Sync Phase 4 assessment schedule & active timeline across concurrent devices."""
+    from .treatment_service import update_assessment_and_timeline
+    status = await update_assessment_and_timeline(
+        hn=body.hn,
+        assessment_schedule_json=body.assessment_schedule_json,
+        timeline_json=body.timeline_json,
+        vn=body.vn,
+    )
+    await broadcast_message(json.dumps({
+        "type": "TREATMENT_STATUS_UPDATE",
+        "action": "assessment_sync",
+        "data": status
+    }))
+    return JSONResponse(content={"status": "synced", "data": status})
+
+
+@app.post("/api/treatment-status/dismiss-single-param")
+async def dismiss_single_param_route(body: DismissSingleParamRequest):
+    """REQ-02: Broadcast Single-Parameter (+3) alert dismissal so other devices close the alert immediately."""
+    from .treatment_service import dismiss_single_param_alert
+    status = await dismiss_single_param_alert(hn=body.hn, vn=body.vn)
+    await broadcast_message(json.dumps({
+        "type": "TREATMENT_STATUS_UPDATE",
+        "action": "dismiss_single_param",
+        "hn": body.hn,
+        "data": status
+    }))
+    return JSONResponse(content={"status": "dismissed", "data": status})
 
 @app.post(
     "/api/treatment-status/clear-treated",

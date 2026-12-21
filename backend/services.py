@@ -166,25 +166,26 @@ def calculate_news_from_row(row: Dict[str, Any]) -> NEWSResult:
         is_avpu_confirmed = True
         chosen_avpu = 'A'
 
-    if gcs is None:
-        missing_data_count += 1
-        breakdown.append(NEWSParameterScore(
-            parameter="avpu", label="Consciousness (GCS)", displayValue="—",
-            score=0, isAbnormal=False, isCritical=False
-        ))
-    elif is_avpu_confirmed:
+    if is_avpu_confirmed:
         avpu_score = 0 if chosen_avpu == 'A' else 3
         total_score += avpu_score
         is_critical = (avpu_score == 3)
         if is_critical:
             has_single_alert = True
+        avpu_display = f"GCS {gcs} ({chosen_avpu})" if gcs is not None else f"{chosen_avpu} (ประเมินโดยพยาบาล)"
         breakdown.append(NEWSParameterScore(
             parameter="avpu",
             label="Consciousness (AVPU)",
-            displayValue=f"GCS {gcs} ({chosen_avpu})",
+            displayValue=avpu_display,
             score=avpu_score,
             isAbnormal=(avpu_score >= 1),
             isCritical=is_critical
+        ))
+    elif gcs is None:
+        # GCS is missing in HOSxP and nurse has not assessed AVPU yet
+        breakdown.append(NEWSParameterScore(
+            parameter="avpu", label="Consciousness (AVPU)", displayValue="รอประเมิน AVPU",
+            score=0, isAbnormal=False, isCritical=False
         ))
     else:
         # GCS < 15 and nurse hasn't assessed AVPU yet
@@ -198,17 +199,18 @@ def calculate_news_from_row(row: Dict[str, Any]) -> NEWSResult:
             isCritical=False
         ))
 
-    # Check clinical completeness of vital signs
+    # Check clinical completeness of vital signs (the 5 core numeric parameters)
     missing_params = []
     if resp_rate is None: missing_params.append("อัตราการหายใจ (RR)")
     if spo2 is None: missing_params.append("ความอิ่มตัวออกซิเจน (SpO2)")
     if temperature is None: missing_params.append("อุณหภูมิร่างกาย (BT)")
     if sbp is None: missing_params.append("ความดันโลหิต (SBP)")
     if heart_rate is None: missing_params.append("ชีพจร (HR)")
-    if gcs is None: missing_params.append("ระดับความรู้สึกตัว (GCS)")
 
-    # If any fundamental vital parameter is totally missing from DB
+    # If any fundamental numeric vital parameter is totally missing from DB
     if len(missing_params) > 0:
+        if not is_avpu_confirmed:
+            missing_params.append("ระดับความรู้สึกตัว (AVPU)" if gcs is None else "รอประเมิน AVPU (GCS < 15)")
         return NEWSResult(
             totalScore=0,
             breakdown=breakdown,
@@ -218,15 +220,17 @@ def calculate_news_from_row(row: Dict[str, Any]) -> NEWSResult:
             calculatedAt="",
             isComplete=False,
             missingParameters=missing_params,
-            needsAvpuPrompt=False,
+            needsAvpuPrompt=not is_avpu_confirmed,
             needsOxygenPrompt=False,
         )
 
     calc_now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
-    # Rule 4: If GCS < 15 and AVPU is not yet assessed
+    # Rule 4: If GCS is missing or < 15 and AVPU is not yet assessed by nurse
     if not is_avpu_confirmed:
-        pending_missing = ["รอประเมิน AVPU (GCS < 15)"]
+        pending_missing = [
+            "รอประเมิน AVPU (ยังไม่มีค่า GCS ใน HOSxP)" if gcs is None else "รอประเมิน AVPU (GCS < 15)"
+        ]
         if not is_oxygen_assessed:
             pending_missing.append("ยังไม่ระบุการได้รับออกซิเจนเสริม")
 
@@ -326,6 +330,141 @@ def calculate_news_from_row(row: Dict[str, Any]) -> NEWSResult:
         needsAvpuPrompt=False,
         needsOxygenPrompt=False,
     )
+
+
+_SHORT_PARAM_LABELS = {
+    "respiratoryRate": "RR",
+    "spO2": "SpO₂",
+    "oxygenSupplementation": "O₂",
+    "temperature": "Temp",
+    "systolicBP": "SBP",
+    "heartRate": "HR",
+    "avpu": "AVPU",
+}
+
+
+def format_news_breakdown_summary(news_res: NEWSResult) -> str:
+    """Format NEWS parameter breakdown for Timeline/HIS display matching frontend formatNewsBreakdownSummary."""
+    if not news_res or not getattr(news_res, "breakdown", None):
+        return ""
+
+    scored_parts = []
+    for item in news_res.breakdown:
+        score = getattr(item, "score", 0)
+        if score and score > 0:
+            param = getattr(item, "parameter", "")
+            display_val = getattr(item, "displayValue", "")
+            if param == "oxygenSupplementation":
+                scored_parts.append(f"O₂ เสริม [+{score}]")
+            else:
+                short_label = _SHORT_PARAM_LABELS.get(param, getattr(item, "label", param))
+                scored_parts.append(f"{short_label} {display_val} [+{score}]")
+
+    is_incomplete = bool(
+        (getattr(news_res, "missingDataCount", 0) or 0) > 0
+        or getattr(news_res, "riskLevel", "") == "incomplete"
+        or getattr(news_res, "isComplete", True) is False
+    )
+
+    if scored_parts:
+        suffix = "; ข้อมูลบางส่วนรอประเมิน" if is_incomplete else ""
+        return f"({', '.join(scored_parts)}{suffix})"
+    if is_incomplete:
+        return "(ข้อมูลบางส่วนรอประเมิน)"
+    return "(สัญญาณชีพอยู่ในเกณฑ์ปกติทุกพารามิเตอร์)"
+
+
+def build_research_evaluation_audit(
+    hn: str,
+    vn: Optional[str],
+    input_vitals: Dict[str, Any],
+    news_res: NEWSResult,
+    calc_completed_at: str,
+    calc_duration_ms: float,
+    is_finished_treatment: bool = False,
+) -> Dict[str, Any]:
+    """
+    Build the standardized 5-element Research Verification Audit payload (REQ-03):
+      1. processing_timestamp + calc_duration_ms
+      2. input_data (all vitals + GCS + AVPU + supplemental_oxygen)
+      3. calculated_score (total_score, risk_level, has_single_param_3, is_complete, breakdown)
+      4. alert_status + alert_reason
+      5. alert_message_expected (message displayed to clinician)
+    """
+    total_score = int(getattr(news_res, "totalScore", 0) or 0)
+    risk_level = str(getattr(news_res, "riskLevel", "low") or "low")
+    has_single = bool(getattr(news_res, "hasSingleParameterAlert", False))
+    is_complete = bool(getattr(news_res, "isComplete", True))
+    needs_avpu = bool(getattr(news_res, "needsAvpuPrompt", False))
+    needs_o2 = bool(getattr(news_res, "needsOxygenPrompt", False))
+
+    breakdown_map: Dict[str, str] = {}
+    critical_parts: list[str] = []
+    for b in (getattr(news_res, "breakdown", None) or []):
+        p_key = getattr(b, "parameter", "")
+        p_val = getattr(b, "displayValue", "—")
+        p_sc = int(getattr(b, "score", 0) or 0)
+        breakdown_map[p_key] = f"{p_val} (+{p_sc})"
+        if p_sc == 3:
+            short_lbl = _SHORT_PARAM_LABELS.get(p_key, p_key)
+            critical_parts.append(f"{short_lbl} {p_val} (+3)")
+
+    breakdown_summary = format_news_breakdown_summary(news_res)
+
+    if is_finished_treatment:
+        alert_status = "SUPPRESSED_ALREADY_TREATED"
+        alert_reason = "ผู้ป่วยสิ้นสุดการรักษาหรือแพทย์ Rule Out Sepsis แล้ว — ระงับการแจ้งเตือนซ้ำ"
+        alert_message_expected = ""
+    elif risk_level == "high" or total_score >= 5:
+        alert_status = "TRIGGERED_SEPSIS_ALERT"
+        alert_reason = f"NEWS >= 5 ({total_score} คะแนน)"
+        alert_message_expected = (
+            f"แจ้งเตือน — เสี่ยงติดเชื้อในกระแสเลือด (NEWS = {total_score} คะแนน)"
+            + (f" {breakdown_summary}" if breakdown_summary else "")
+        )
+    elif has_single:
+        alert_status = "TRIGGERED_SINGLE_PARAM_3"
+        alert_reason = f"พารามิเตอร์เดี่ยววิกฤต +3 ({', '.join(critical_parts) or '1 พารามิเตอร์'}) ขณะที่คะแนนรวม = {total_score}"
+        alert_message_expected = (
+            f"แจ้งเตือนพารามิเตอร์วิกฤต (+3 คะแนน): {', '.join(critical_parts) or 'พบค่าวิกฤต'} (NEWS รวม = {total_score} คะแนน)"
+        )
+    elif needs_avpu or needs_o2 or risk_level == "incomplete":
+        alert_status = "PROMPT_AVPU_O2_REQUIRED"
+        missing_list = list(getattr(news_res, "missingParameters", None) or [])
+        alert_reason = ", ".join(missing_list) if missing_list else "รอประเมิน AVPU หรือสถานะออกซิเจนเสริม (O₂)"
+        alert_message_expected = f"รอประเมินเพิ่มเติมก่อนสรุปผล NEWS ({alert_reason})"
+    else:
+        alert_status = "NO_ALERT_LOW_RISK"
+        alert_reason = f"ความเสี่ยงต่ำ (NEWS = {total_score} คะแนน และไม่มีพารามิเตอร์เดี่ยว +3)"
+        alert_message_expected = ""
+
+    return {
+        "processing_timestamp": calc_completed_at,
+        "calc_duration_ms": calc_duration_ms,
+        "hn": hn,
+        "vn": vn,
+        "input_data": {
+            "rr": input_vitals.get("resp_rate"),
+            "spo2": input_vitals.get("spo2"),
+            "temperature": input_vitals.get("temperature"),
+            "sbp": input_vitals.get("sbp"),
+            "dbp": input_vitals.get("dbp"),
+            "heart_rate": input_vitals.get("heart_rate"),
+            "gcs": input_vitals.get("gcs"),
+            "avpu": input_vitals.get("assessed_avpu") or ("A" if input_vitals.get("gcs") == 15 else None),
+            "supplemental_oxygen": input_vitals.get("supplemental_oxygen"),
+        },
+        "calculated_score": {
+            "total_score": total_score,
+            "risk_level": risk_level,
+            "has_single_param_3": has_single,
+            "is_complete": is_complete,
+            "breakdown": breakdown_map,
+        },
+        "alert_status": alert_status,
+        "alert_reason": alert_reason,
+        "alert_message_expected": alert_message_expected,
+    }
 
 
 def parse_db_date(vstdate) -> date:

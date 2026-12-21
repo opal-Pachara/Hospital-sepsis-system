@@ -24,9 +24,20 @@ export function usePatientData() {
   const { setPatients, selectPatient, setConnectionStatus, setLoading, queueAlert } = useRTSASStore();
   const alertedKeysRef = useRef<Set<string>>(new Set());
   const singleParamAlertedKeysRef = useRef<Set<string>>(new Set());
+  const lastDateRef = useRef<string>(new Date().toLocaleDateString('en-CA'));
 
   const fetchPatients = useCallback(async (forceRefresh = false) => {
     try {
+      // Detect local midnight calendar-date rollover even if WebSocket was disconnected
+      const todayStr = new Date().toLocaleDateString('en-CA');
+      if (todayStr !== lastDateRef.current) {
+        console.log(`[usePatientData] Calendar date rolled over (${lastDateRef.current} -> ${todayStr}); clearing previous-day patients.`);
+        lastDateRef.current = todayStr;
+        alertedKeysRef.current.clear();
+        singleParamAlertedKeysRef.current.clear();
+        useRTSASStore.getState().resetForNewDay(todayStr);
+      }
+
       const url = forceRefresh ? '/api/patients?refresh=true' : '/api/patients';
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -38,13 +49,21 @@ export function usePatientData() {
       const curSelectedId = useRTSASStore.getState().selectedPatient?.id;
       setPatients(patients);
 
-      // Preserve active selected patient if one was currently being treated
-      if (curSelectedId && !useRTSASStore.getState().selectedPatient) {
+      // Preserve active selected patient only if still present in today's ER list
+      const stillInTodayList = curSelectedId
+        ? patients.some((p) => p.id === curSelectedId || p.hn === curSelectedId)
+        : false;
+      if (curSelectedId && stillInTodayList && !useRTSASStore.getState().selectedPatient) {
         useRTSASStore.getState().selectPatient(curSelectedId);
       }
 
       // Synchronize centralized treatment status from backend into store
+      // (skip overwriting the active patient while the nurse has AVPUAssessmentModal open)
+      const isAssessingAvpuNow = useRTSASStore.getState().ui.modal.activeModal === 'avpu_assessment';
       patients.forEach((p) => {
+        if (isAssessingAvpuNow && curSelectedId && (p.id === curSelectedId || p.hn === curSelectedId)) {
+          return;
+        }
         if (p.treatmentStatus) {
           useRTSASStore.getState().syncServerTreatmentStatus(p.treatmentStatus);
         } else {
@@ -100,7 +119,8 @@ export function usePatientData() {
             p.treatmentStatus?.treatment_completed ||
             p.treatmentStatus?.sepsis_ruled_out ||
             p.treatmentStatus?.acknowledged ||
-            p.treatmentStatus?.doctor_confirmed
+            p.treatmentStatus?.doctor_confirmed ||
+            p.treatmentStatus?.single_param_dismissed
           ) {
             return false;
           }
@@ -120,7 +140,10 @@ export function usePatientData() {
           const singleKey = `single3_${singleParamPatient.hn}_${singleParamPatient.arrivalTime || ''}_${singleParamPatient.latestNewsScore}`;
           singleParamAlertedKeysRef.current.add(singleKey);
           useRTSASStore.getState().openModal('single_param_alert', buildSingleParamModalData(singleParamPatient));
-          useRTSASStore.getState().selectPatient(singleParamPatient.id);
+          // Never hijack selectedPatient if the nurse is already viewing another patient
+          if (!beforeSingleState.selectedPatient) {
+            useRTSASStore.getState().selectPatient(singleParamPatient.id);
+          }
         }
       }
 
@@ -179,6 +202,13 @@ export function useWebSocketAlerts() {
       try {
         const raw = JSON.parse(event.data);
 
+        // Midnight day-by-day reset broadcast from backend scheduler (00:00)
+        if (raw.type === 'MIDNIGHT_RESET') {
+          console.log(`[WebSocket] Midnight reset received for ${raw.date || 'new day'} — clearing previous-day patients`);
+          useRTSASStore.getState().resetForNewDay(raw.date);
+          return;
+        }
+
         // Centralized treatment status updates broadcast from backend
         if (raw.type === 'TREATMENT_STATUS_UPDATE') {
           if (raw.action === 'clear_treated') {
@@ -214,6 +244,14 @@ export function useWebSocketAlerts() {
 
               // 🛑 CLINICAL REQUIREMENT: NEVER bounce to another patient when a patient is ruled out / archived!
               // Keep the current patient view intact so clinicians can review and copy their Timeline.
+            }
+          } else if (raw.action === 'dismiss_single_param') {
+            const dismissedHn = raw.hn || raw.data?.hn;
+            if (dismissedHn) {
+              useRTSASStore.getState().markAlertDismissed(dismissedHn, `single3_${dismissedHn}`);
+            }
+            if (raw.data) {
+              useRTSASStore.getState().syncServerTreatmentStatus(raw.data);
             }
           } else if (raw.data) {
             useRTSASStore.getState().syncServerTreatmentStatus(raw.data);

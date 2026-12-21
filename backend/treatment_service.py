@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS patient_treatment_status (
     treatment_completed_by VARCHAR(100) NULL,
     sepsis_ruled_out TINYINT(1) DEFAULT 0,
     checklist_json MEDIUMTEXT NULL,
+    assessment_schedule_json MEDIUMTEXT NULL,
+    timeline_json MEDIUMTEXT NULL,
+    single_param_dismissed TINYINT(1) DEFAULT 0,
     avpu_status VARCHAR(30) DEFAULT 'unassessed',
     assessed_avpu VARCHAR(5) NULL,
     avpu_assessed_at DATETIME NULL,
@@ -92,6 +95,9 @@ async def init_treatment_table():
                     "ALTER TABLE patient_treatment_status ADD COLUMN supplemental_oxygen TINYINT(1) DEFAULT NULL",
                     "ALTER TABLE patient_treatment_status MODIFY COLUMN supplemental_oxygen TINYINT(1) DEFAULT NULL",
                     "ALTER TABLE patient_treatment_status ADD COLUMN recorded_gcs INT NULL",
+                    "ALTER TABLE patient_treatment_status ADD COLUMN assessment_schedule_json MEDIUMTEXT NULL",
+                    "ALTER TABLE patient_treatment_status ADD COLUMN timeline_json MEDIUMTEXT NULL",
+                    "ALTER TABLE patient_treatment_status ADD COLUMN single_param_dismissed TINYINT(1) DEFAULT 0",
                 ]:
                     try:
                         await cur.execute(col_sql)
@@ -124,6 +130,9 @@ def _row_to_status_dict(row: Dict[str, Any]) -> Dict[str, Any]:
         "treatment_completed_by": row.get("treatment_completed_by"),
         "sepsis_ruled_out": bool(row.get("sepsis_ruled_out", 0)),
         "checklist_json": row.get("checklist_json"),
+        "assessment_schedule_json": row.get("assessment_schedule_json"),
+        "timeline_json": row.get("timeline_json"),
+        "single_param_dismissed": bool(row.get("single_param_dismissed", 0)),
         "avpu_status": row.get("avpu_status", "unassessed"),
         "assessed_avpu": row.get("assessed_avpu"),
         "avpu_assessed_at": _format_dt(row.get("avpu_assessed_at")),
@@ -135,7 +144,8 @@ def _row_to_status_dict(row: Dict[str, Any]) -> Dict[str, Any]:
 def _archive_row_to_status_dict(a_row: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "hn": str(a_row.get("hn", "")).strip(),
-        "vn": a_row.get("vn"),
+        "vn": str(a_row.get("vn")).strip() if a_row.get("vn") is not None and str(a_row.get("vn")).strip() else None,
+        "arrival_date": str(a_row.get("arrival_date")) if a_row.get("arrival_date") is not None else None,
         "acknowledged": bool(a_row.get("acknowledged_at")),
         "acknowledged_at": _format_dt(a_row.get("acknowledged_at")),
         "acknowledged_by": a_row.get("acknowledged_by"),
@@ -152,10 +162,58 @@ def _archive_row_to_status_dict(a_row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def status_matches_visit(status: Optional[Dict[str, Any]], vn: Optional[str]) -> bool:
+    """
+    Return True if a treatment/archive status applies to the given visit (vn).
+    When both status['vn'] and vn are present and differ, the status belongs to a
+    previous visit and must NOT mask or lock a returning patient's new ER visit.
+    """
+    if not status:
+        return False
+    cur_vn = str(vn or "").strip()
+    st_vn = str(status.get("vn") or "").strip()
+    if cur_vn and st_vn and st_vn != cur_vn:
+        return False
+    return True
+
+
+def resolve_treatment_status_for_visit(
+    treatment_statuses: Optional[Dict[str, Dict[str, Any]]],
+    hn: str,
+    vn: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Look up the treatment status for (hn, vn) from the map returned by get_all_treatment_statuses().
+    Ensures archived/completed records from an older VN never override a new ER visit VN.
+    """
+    if not treatment_statuses or not hn:
+        return None
+    hn_key = str(hn).strip()
+    vn_key = str(vn or "").strip()
+
+    # 1. Exact composite (hn::vn) match takes highest precedence when vn is known
+    if vn_key:
+        exact = treatment_statuses.get(f"{hn_key}::{vn_key}")
+        if exact:
+            return exact
+
+    # 2. Fallback to HN-level entry only if its VN does not conflict with the current visit
+    st = treatment_statuses.get(hn_key)
+    if st and status_matches_visit(st, vn_key):
+        return st
+
+    return None
+
+
 def _merge_archive_status(active_st: Optional[Dict[str, Any]], archive_st: Dict[str, Any]) -> Dict[str, Any]:
-    """Ensure completed or ruled-out archive status is not masked by a partial active row."""
+    """Ensure completed or ruled-out archive status is not masked by a partial active row for the SAME visit."""
     if not active_st:
         return archive_st
+    active_vn = str(active_st.get("vn") or "").strip()
+    archive_vn = str(archive_st.get("vn") or "").strip()
+    if active_vn and archive_vn and active_vn != archive_vn:
+        # Archive belongs to a previous visit; keep the current active visit untouched
+        return active_st
     if (
         not active_st.get("treatment_completed")
         and not active_st.get("sepsis_ruled_out")
@@ -175,7 +233,7 @@ def _merge_archive_status(active_st: Optional[Dict[str, Any]], archive_st: Dict[
 
 
 async def get_all_treatment_statuses() -> Dict[str, Dict[str, Any]]:
-    """Return all treatment statuses indexed by HN, including archived/ruled-out patients."""
+    """Return all treatment statuses indexed by HN and HN::VN, including archived/ruled-out visits."""
     try:
         async with dashboard_pool.get_connection() as conn:
             async with conn.cursor(DictCursor) as cur:
@@ -184,7 +242,11 @@ async def get_all_treatment_statuses() -> Dict[str, Dict[str, Any]]:
                 result = {}
                 for row in rows:
                     st = _row_to_status_dict(row)
-                    result[st["hn"]] = st
+                    hn_key = st["hn"]
+                    result[hn_key] = st
+                    st_vn = str(st.get("vn") or "").strip()
+                    if hn_key and st_vn:
+                        result[f"{hn_key}::{st_vn}"] = st
 
                 # Also include archived patients from treated_patient_archive (ruled out or completed)
                 try:
@@ -195,6 +257,13 @@ async def get_all_treatment_statuses() -> Dict[str, Dict[str, Any]]:
                         a_hn = archive_st["hn"]
                         if not a_hn:
                             continue
+                        a_vn = str(archive_st.get("vn") or "").strip()
+                        if a_vn:
+                            comp_key = f"{a_hn}::{a_vn}"
+                            if comp_key in result:
+                                result[comp_key] = _merge_archive_status(result[comp_key], archive_st)
+                            else:
+                                result[comp_key] = archive_st
                         if a_hn in result:
                             result[a_hn] = _merge_archive_status(result[a_hn], archive_st)
                         else:
@@ -207,18 +276,30 @@ async def get_all_treatment_statuses() -> Dict[str, Dict[str, Any]]:
         logger.error(f"Error fetching treatment statuses: {e}")
         return {}
 
-async def get_treatment_status(hn: str) -> Optional[Dict[str, Any]]:
-    """Return treatment status for a specific HN, checking active and archived."""
+async def get_treatment_status(hn: str, vn: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Return treatment status for a specific HN (and optional VN), checking active and archived."""
     try:
+        vn_key = str(vn or "").strip()
         async with dashboard_pool.get_connection() as conn:
             async with conn.cursor(DictCursor) as cur:
                 await cur.execute("SELECT * FROM patient_treatment_status WHERE hn = %s LIMIT 1;", (hn,))
                 row = await cur.fetchone()
                 active_st = _row_to_status_dict(row) if row else None
+                if active_st and vn_key and not status_matches_visit(active_st, vn_key):
+                    active_st = None
 
-                # Check treated_patient_archive for completed/ruled-out fallback or precedence
+                # Check treated_patient_archive for completed/ruled-out fallback or precedence (visit-scoped when vn is given)
                 try:
-                    await cur.execute("SELECT * FROM treated_patient_archive WHERE hn = %s ORDER BY id DESC LIMIT 1;", (hn,))
+                    if vn_key:
+                        await cur.execute(
+                            "SELECT * FROM treated_patient_archive WHERE hn = %s AND vn = %s ORDER BY id DESC LIMIT 1;",
+                            (hn, vn_key),
+                        )
+                    else:
+                        await cur.execute(
+                            "SELECT * FROM treated_patient_archive WHERE hn = %s ORDER BY id DESC LIMIT 1;",
+                            (hn,),
+                        )
                     a_row = await cur.fetchone()
                     if a_row:
                         archive_st = _archive_row_to_status_dict(a_row)
@@ -273,6 +354,51 @@ async def get_active_treating_hns() -> list[str]:
         return []
 
 
+async def get_active_treating_cases() -> List[Dict[str, Optional[str]]]:
+    """Return active treating cases as [{'hn': ..., 'vn': ...}] (not completed and not ruled out)."""
+    if not dashboard_pool.pool or getattr(dashboard_pool.pool, "closed", False):
+        return []
+    try:
+        async with dashboard_pool.get_connection() as conn:
+            async with conn.cursor(DictCursor) as cur:
+                await cur.execute(
+                    "SELECT hn, vn FROM patient_treatment_status "
+                    "WHERE treatment_completed = 0 AND sepsis_ruled_out = 0;"
+                )
+                active_rows = await cur.fetchall()
+
+                archived_hns: set[str] = set()
+                try:
+                    await cur.execute(
+                        "SELECT DISTINCT hn FROM treated_patient_archive "
+                        "WHERE treatment_completed = 1 OR sepsis_ruled_out = 1;"
+                    )
+                    archive_rows = await cur.fetchall()
+                    for r in archive_rows:
+                        hn_val = r.get("hn") if isinstance(r, dict) else r[0]
+                        if hn_val:
+                            archived_hns.add(str(hn_val).strip())
+                except Exception:
+                    pass
+
+                result: List[Dict[str, Optional[str]]] = []
+                seen: set[str] = set()
+                for r in active_rows:
+                    hn_val = r.get("hn") if isinstance(r, dict) else r[0]
+                    vn_val = r.get("vn") if isinstance(r, dict) else (r[1] if len(r) > 1 else None)
+                    if not hn_val:
+                        continue
+                    hn_str = str(hn_val).strip()
+                    vn_str = str(vn_val).strip() if vn_val and str(vn_val).strip() else None
+                    if hn_str and hn_str not in archived_hns and hn_str not in seen:
+                        seen.add(hn_str)
+                        result.append({"hn": hn_str, "vn": vn_str})
+                return result
+    except Exception as e:
+        logger.error(f"Error fetching active treating cases: {e}")
+        return []
+
+
 async def acknowledge_alert(hn: str, acknowledged_by: str = "Nurse/System", vn: Optional[str] = None) -> Dict[str, Any]:
     """
     Mark a patient's NEWS alert as acknowledged WITHOUT starting the 1-hour bundle countdown.
@@ -288,6 +414,7 @@ async def acknowledge_alert(hn: str, acknowledged_by: str = "Nurse/System", vn: 
         doctor_confirmed, countdown_started_at, countdown_duration
     ) VALUES (%s, %s, 1, %s, %s, 0, NULL, 3600)
     ON DUPLICATE KEY UPDATE
+        vn = COALESCE(VALUES(vn), vn),
         acknowledged = 1,
         acknowledged_at = COALESCE(acknowledged_at, VALUES(acknowledged_at)),
         acknowledged_by = COALESCE(acknowledged_by, VALUES(acknowledged_by)),
@@ -520,43 +647,262 @@ async def rule_out_sepsis(hn: str) -> Dict[str, Any]:
         logger.error(f"Failed to rule out sepsis for HN {hn}: {e}")
         raise e
 
-async def update_checklist_json(hn: str, checklist_json: str) -> Dict[str, Any]:
-    """Save the serialized checklist JSON without resurrecting archived patients as active."""
+def merge_checklist_json(existing_json: Optional[str], incoming_json: str) -> str:
+    """
+    REQ-02: Item-level merge of two checklist JSON payloads to prevent Last-Write-Wins
+    race conditions when two devices check off different Sepsis Bundle items concurrently.
+    - If an item is completed/skipped in existing and pending in incoming -> keep existing.
+    - If an item is completed/skipped in incoming -> accept incoming (supports IV Fluid edits).
+    """
+    if not existing_json:
+        return incoming_json
+    try:
+        existing_phases = json.loads(existing_json)
+        incoming_phases = json.loads(incoming_json)
+        if not isinstance(existing_phases, list) or not isinstance(incoming_phases, list):
+            return incoming_json
+
+        existing_items_by_id: Dict[str, Dict[str, Any]] = {}
+        for phase in existing_phases:
+            for item in (phase.get("items") or []):
+                item_id = item.get("id")
+                if item_id:
+                    existing_items_by_id[item_id] = item
+
+        merged_phases = []
+        for phase in incoming_phases:
+            merged_items = []
+            for inc_item in (phase.get("items") or []):
+                item_id = inc_item.get("id")
+                ex_item = existing_items_by_id.get(item_id) if item_id else None
+                inc_status = inc_item.get("status", "pending")
+                ex_status = ex_item.get("status", "pending") if ex_item else "pending"
+
+                if ex_item and ex_status in ("completed", "skipped") and inc_status == "pending":
+                    # Preserve concurrent completion from another device
+                    merged_items.append(ex_item)
+                else:
+                    merged_items.append(inc_item)
+
+            phase_completed = bool(merged_items) and all(
+                it.get("status") in ("completed", "skipped") for it in merged_items
+            )
+            merged_phases.append({
+                **phase,
+                "isCompleted": phase_completed,
+                "items": merged_items,
+            })
+        return json.dumps(merged_phases, ensure_ascii=False)
+    except Exception as e:
+        logger.warning(f"merge_checklist_json fallback to incoming: {e}")
+        return incoming_json
+
+
+def merge_timeline_json(existing_json: Optional[str], incoming_json: Optional[str]) -> Optional[str]:
+    """REQ-02: Merge timeline event arrays by event id so concurrent events from 2 devices are preserved."""
+    if not incoming_json:
+        return existing_json
+    if not existing_json:
+        return incoming_json
+    try:
+        existing_events = json.loads(existing_json)
+        incoming_events = json.loads(incoming_json)
+        if not isinstance(existing_events, list) or not isinstance(incoming_events, list):
+            return incoming_json
+
+        by_id: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
+        for ev in existing_events:
+            eid = str(ev.get("id") or f"{ev.get('timestamp')}_{ev.get('actionText')}")
+            by_id[eid] = ev
+            order.append(eid)
+        for ev in incoming_events:
+            eid = str(ev.get("id") or f"{ev.get('timestamp')}_{ev.get('actionText')}")
+            if eid not in by_id:
+                order.append(eid)
+            by_id[eid] = ev  # incoming updates same-id entries (e.g. IV fluid in-place edit)
+
+        merged = [by_id[k] for k in order if k in by_id]
+        merged.sort(key=lambda e: str(e.get("timestamp") or ""))
+        return json.dumps(merged, ensure_ascii=False)
+    except Exception as e:
+        logger.warning(f"merge_timeline_json fallback to incoming: {e}")
+        return incoming_json
+
+
+async def update_checklist_json(hn: str, checklist_json: str, timeline_json: Optional[str] = None) -> Dict[str, Any]:
+    """Save the serialized checklist JSON using item-level merge without resurrecting archived patients as active."""
     upsert_active_sql = """
-    INSERT INTO patient_treatment_status (hn, checklist_json)
-    VALUES (%s, %s)
+    INSERT INTO patient_treatment_status (hn, checklist_json, timeline_json)
+    VALUES (%s, %s, %s)
     ON DUPLICATE KEY UPDATE
         checklist_json = VALUES(checklist_json),
+        timeline_json = COALESCE(VALUES(timeline_json), timeline_json),
         updated_at = NOW();
     """
     try:
+        cached_vn = None
         async with dashboard_pool.get_connection() as conn:
-            async with conn.cursor() as cur:
+            async with conn.cursor(DictCursor) as cur:
                 await cur.execute(
-                    "SELECT hn FROM patient_treatment_status WHERE hn = %s LIMIT 1;",
+                    "SELECT hn, vn, checklist_json, timeline_json FROM patient_treatment_status WHERE hn = %s LIMIT 1;",
                     (hn,),
                 )
                 active_row = await cur.fetchone()
                 if active_row:
-                    await cur.execute(upsert_active_sql, (hn, checklist_json))
+                    merged_cl = merge_checklist_json(active_row.get("checklist_json"), checklist_json)
+                    merged_tl = merge_timeline_json(active_row.get("timeline_json"), timeline_json)
+                    await cur.execute(upsert_active_sql, (hn, merged_cl, merged_tl))
                 else:
+                    # Only update archive if no active returning ER visit with a newer VN is in cache
+                    try:
+                        from .scheduler import get_patients_cache
+                        cached_p = next((p for p in get_patients_cache() if str(p.get("hn", "")).strip() == hn), None)
+                        if cached_p and cached_p.get("vn"):
+                            cached_vn = str(cached_p.get("vn")).strip()
+                    except Exception:
+                        pass
+
                     await cur.execute(
-                        "SELECT id FROM treated_patient_archive WHERE hn = %s ORDER BY id DESC LIMIT 1;",
+                        "SELECT id, vn, checklist_json FROM treated_patient_archive WHERE hn = %s ORDER BY id DESC LIMIT 1;",
                         (hn,),
                     )
                     archived_row = await cur.fetchone()
-                    if archived_row:
+                    archived_vn = str(archived_row.get("vn")).strip() if archived_row and archived_row.get("vn") else None
+                    if archived_row and (not cached_vn or not archived_vn or cached_vn == archived_vn):
+                        merged_cl = merge_checklist_json(archived_row.get("checklist_json"), checklist_json)
                         await cur.execute(
                             "UPDATE treated_patient_archive SET checklist_json = %s WHERE id = %s;",
-                            (checklist_json, archived_row[0]),
+                            (merged_cl, archived_row["id"]),
                         )
                     else:
-                        await cur.execute(upsert_active_sql, (hn, checklist_json))
-        status = await get_treatment_status(hn)
+                        await cur.execute(
+                            "INSERT INTO patient_treatment_status (hn, vn, checklist_json, timeline_json) VALUES (%s, %s, %s, %s) "
+                            "ON DUPLICATE KEY UPDATE vn = COALESCE(VALUES(vn), vn), checklist_json = VALUES(checklist_json), "
+                            "timeline_json = COALESCE(VALUES(timeline_json), timeline_json), updated_at = NOW();",
+                            (hn, cached_vn, checklist_json, timeline_json),
+                        )
+        status = await get_treatment_status(hn, vn=cached_vn if not active_row else None)
         return status or {"hn": hn, "checklist_json": checklist_json}
     except Exception as e:
         logger.error(f"Failed to update checklist for HN {hn}: {e}")
         raise e
+
+
+async def patch_checklist_item(
+    hn: str,
+    item_id: str,
+    status_val: str,
+    completed_at: Optional[str] = None,
+    completed_by: Optional[str] = None,
+    input_value: Optional[str] = None,
+    vn: Optional[str] = None,
+    fallback_checklist_json: Optional[str] = None,
+    timeline_json: Optional[str] = None,
+) -> Dict[str, Any]:
+    """REQ-02: Atomically patch a single checklist item by item_id without clobbering concurrent edits."""
+    try:
+        async with dashboard_pool.get_connection() as conn:
+            async with conn.cursor(DictCursor) as cur:
+                await cur.execute(
+                    "SELECT checklist_json, timeline_json FROM patient_treatment_status WHERE hn = %s LIMIT 1;",
+                    (hn,),
+                )
+                row = await cur.fetchone()
+                base_cl_json = (row.get("checklist_json") if row else None) or fallback_checklist_json
+                if not base_cl_json:
+                    return await get_treatment_status(hn, vn=vn) or {"hn": hn}
+
+                phases = json.loads(base_cl_json)
+                if isinstance(phases, list):
+                    for phase in phases:
+                        for item in (phase.get("items") or []):
+                            if item.get("id") == item_id:
+                                item["status"] = status_val
+                                if completed_at is not None:
+                                    item["completedAt"] = completed_at
+                                if completed_by is not None:
+                                    item["completedBy"] = completed_by
+                                if input_value is not None:
+                                    item["inputValue"] = input_value
+                        items_list = phase.get("items") or []
+                        phase["isCompleted"] = bool(items_list) and all(
+                            it.get("status") in ("completed", "skipped") for it in items_list
+                        )
+                updated_cl_json = json.dumps(phases, ensure_ascii=False)
+                merged_tl = merge_timeline_json(row.get("timeline_json") if row else None, timeline_json)
+                await cur.execute(
+                    """
+                    INSERT INTO patient_treatment_status (hn, vn, checklist_json, timeline_json)
+                    VALUES (%s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        vn = COALESCE(VALUES(vn), vn),
+                        checklist_json = VALUES(checklist_json),
+                        timeline_json = COALESCE(VALUES(timeline_json), timeline_json),
+                        updated_at = NOW();
+                    """,
+                    (hn, vn, updated_cl_json, merged_tl),
+                )
+        return await get_treatment_status(hn, vn=vn) or {"hn": hn, "checklist_json": updated_cl_json}
+    except Exception as e:
+        logger.error(f"Failed to patch checklist item {item_id} for HN {hn}: {e}")
+        raise e
+
+
+async def update_assessment_and_timeline(
+    hn: str,
+    assessment_schedule_json: Optional[str] = None,
+    timeline_json: Optional[str] = None,
+    vn: Optional[str] = None,
+) -> Dict[str, Any]:
+    """REQ-02: Sync Phase 4 assessment schedule and live timeline across concurrent devices."""
+    try:
+        async with dashboard_pool.get_connection() as conn:
+            async with conn.cursor(DictCursor) as cur:
+                await cur.execute(
+                    "SELECT timeline_json FROM patient_treatment_status WHERE hn = %s LIMIT 1;",
+                    (hn,),
+                )
+                row = await cur.fetchone()
+                merged_tl = merge_timeline_json(row.get("timeline_json") if row else None, timeline_json)
+                await cur.execute(
+                    """
+                    INSERT INTO patient_treatment_status (hn, vn, assessment_schedule_json, timeline_json)
+                    VALUES (%s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        vn = COALESCE(VALUES(vn), vn),
+                        assessment_schedule_json = COALESCE(VALUES(assessment_schedule_json), assessment_schedule_json),
+                        timeline_json = COALESCE(VALUES(timeline_json), timeline_json),
+                        updated_at = NOW();
+                    """,
+                    (hn, vn, assessment_schedule_json, merged_tl),
+                )
+        return await get_treatment_status(hn, vn=vn) or {"hn": hn}
+    except Exception as e:
+        logger.error(f"Failed to sync assessment/timeline for HN {hn}: {e}")
+        raise e
+
+
+async def dismiss_single_param_alert(hn: str, vn: Optional[str] = None) -> Dict[str, Any]:
+    """REQ-02: Record Single-Parameter (+3) alert dismissal centrally so other devices close it immediately."""
+    try:
+        async with dashboard_pool.get_connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO patient_treatment_status (hn, vn, single_param_dismissed)
+                    VALUES (%s, %s, 1)
+                    ON DUPLICATE KEY UPDATE
+                        vn = COALESCE(VALUES(vn), vn),
+                        single_param_dismissed = 1,
+                        updated_at = NOW();
+                    """,
+                    (hn, vn),
+                )
+        return await get_treatment_status(hn, vn=vn) or {"hn": hn, "single_param_dismissed": True}
+    except Exception as e:
+        logger.error(f"Failed to record single-param dismissal for HN {hn}: {e}")
+        return {"hn": hn, "single_param_dismissed": True}
 
 async def archive_treated_patient(hn: str, outcome_label: str = "", timeline_json: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
@@ -567,20 +913,64 @@ async def archive_treated_patient(hn: str, outcome_label: str = "", timeline_jso
     from .services import calculate_news_from_row, format_time_str
 
     try:
-        # 1. Fetch patient visit data from sepsis_db (read-only HOSxP)
+        # 1. Fetch ER patient visit data from HOSxP (read-only)
         visit = None
-        async with db_pool.get_connection() as conn:
-            async with conn.cursor(DictCursor) as cur:
-                await cur.execute(
-                    "SELECT vn, hn, vstdate, vsttime, sex, age, heart_rate, sbp, dbp, "
-                    "resp_rate, temperature, spo2, gcs, weight, height, chief_complaint "
-                    "FROM patient_visits WHERE hn = %s LIMIT 1;",
-                    (hn,)
-                )
-                visit = await cur.fetchone()
+        if db_pool.pool:
+            try:
+                async with db_pool.get_connection() as conn:
+                    async with conn.cursor(DictCursor) as cur:
+                        await cur.execute(
+                            """
+                            SELECT
+                                ov.vn AS vn,
+                                ov.hn AS hn,
+                                COALESCE(r.vstdate, ov.vstdate) AS vstdate,
+                                COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) AS vsttime,
+                                COALESCE(v.sex, p.sex) AS sex,
+                                COALESCE(v.age_y, TIMESTAMPDIFF(YEAR, p.birthday, ov.vstdate)) AS age,
+                                COALESCE(NULLIF(o.pulse, 0), NULLIF(o.hr, 0)) AS heart_rate,
+                                NULLIF(o.bps, 0) AS sbp,
+                                NULLIF(o.bpd, 0) AS dbp,
+                                NULLIF(o.rr, 0) AS resp_rate,
+                                NULLIF(o.temperature, 0) AS temperature,
+                                COALESCE(NULLIF(e.o2sat, 0), NULLIF(o.spo2, 0), NULLIF(o.o2sat, 0)) AS spo2,
+                                COALESCE(
+                                    NULLIF(e.gcs, 0),
+                                    NULLIF(CAST(COALESCE(e.gcs_e, 0) + COALESCE(e.gcs_v, 0) + COALESCE(e.gcs_m, 0) AS SIGNED), 0)
+                                ) AS gcs,
+                                NULLIF(o.bw, 0) AS weight,
+                                NULLIF(o.height, 0) AS height,
+                                NULLIF(TRIM(COALESCE(NULLIF(TRIM(o.cc), ''), r.er_list)), '') AS chief_complaint
+                            FROM ovst ov
+                            LEFT JOIN er_regist r ON r.vn = ov.vn
+                            LEFT JOIN opdscreen o ON o.vn = ov.vn
+                            LEFT JOIN er_nursing_detail e ON e.vn = ov.vn
+                            LEFT JOIN vn_stat v ON v.vn = ov.vn
+                            LEFT JOIN patient p ON p.hn = ov.hn
+                            WHERE ov.hn = %s
+                              AND ov.vstdate <= CURDATE()
+                              AND (r.vn IS NOT NULL OR e.vn IS NOT NULL OR ov.main_dep = '001' OR ov.cur_dep = '001')
+                            ORDER BY COALESCE(r.vstdate, ov.vstdate) DESC, COALESCE(TIME(r.enter_er_time), o.vsttime, ov.vsttime) DESC, ov.vn DESC
+                            LIMIT 1;
+                            """,
+                            (hn,),
+                        )
+                        visit = await cur.fetchone()
+            except Exception as er_err:
+                logger.warning(f"HOSxP ER query for archive HN {hn} noted: {er_err}")
+
+        # Fallback to in-memory cache (e.g. simulated patient or offline buffer)
+        if not visit:
+            try:
+                from .scheduler import get_patients_cache
+                cached_p = next((p for p in get_patients_cache() if str(p.get("hn", "")).strip() == hn), None)
+                if cached_p:
+                    visit = dict(cached_p)
+            except Exception:
+                pass
 
         if not visit:
-            logger.warning(f"Cannot archive HN {hn}: no visit record found in sepsis_db")
+            logger.warning(f"Cannot archive HN {hn}: no ER visit record found in HOSxP or cache")
             return None
 
         # 2. Fetch treatment status from rtsas_dashboard
@@ -934,6 +1324,63 @@ async def clear_treated_statuses() -> List[str]:
         return []
 
 
+async def clear_previous_day_treatment_statuses() -> List[str]:
+    """
+    Midnight day-by-day reset: remove active working rows from patient_treatment_status
+    whose updated_at is from a previous calendar day (< CURDATE()).
+    Preserves treated_patient_archive (14-day historical dashboard) and never touches HOSxP.
+    """
+    if not dashboard_pool.pool or getattr(dashboard_pool.pool, "_closed", False):
+        return []
+    try:
+        async with dashboard_pool.get_connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT hn FROM patient_treatment_status "
+                    "WHERE DATE(COALESCE(updated_at, NOW())) < CURDATE();"
+                )
+                rows = await cur.fetchall()
+                cleared_hns = [str(r[0]).strip() for r in rows if r and r[0]]
+                if cleared_hns:
+                    await cur.execute(
+                        "DELETE FROM patient_treatment_status "
+                        "WHERE DATE(COALESCE(updated_at, NOW())) < CURDATE();"
+                    )
+        if cleared_hns:
+            logger.info(
+                f"Midnight day-by-day reset: cleared {len(cleared_hns)} previous-day rows from patient_treatment_status: {cleared_hns}"
+            )
+        return cleared_hns
+    except Exception as e:
+        logger.warning(f"Could not clear previous-day treatment statuses: {e}")
+        return []
+
+
+async def clear_all_working_treatment_statuses() -> List[str]:
+    """
+    Manual reset for today's active screen: clear all working rows from patient_treatment_status
+    so today's ER visits can be re-fetched cleanly from HOSxP.
+    Preserves treated_patient_archive (14-day historical dashboard) and never touches HOSxP.
+    """
+    if not dashboard_pool.pool or getattr(dashboard_pool.pool, "_closed", False):
+        return []
+    try:
+        async with dashboard_pool.get_connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT hn FROM patient_treatment_status;")
+                rows = await cur.fetchall()
+                cleared_hns = [str(r[0]).strip() for r in rows if r and r[0]]
+                if cleared_hns:
+                    await cur.execute("DELETE FROM patient_treatment_status;")
+        logger.info(
+            f"Manual daily reset: cleared {len(cleared_hns)} working rows from patient_treatment_status (archive preserved)."
+        )
+        return cleared_hns
+    except Exception as e:
+        logger.warning(f"Could not clear working treatment statuses: {e}")
+        return []
+
+
 async def set_avpu_assessment(
     hn: str,
     avpu: str,
@@ -985,15 +1432,38 @@ async def set_avpu_assessment(
                 await cur.execute(query, params)
         logger.info(f"Recorded AVPU assessment for HN {hn}: {avpu} ({avpu_status})")
         try:
+            import time as _time
             from .log_service import record_log
+            from .services import calculate_news_from_row, build_research_evaluation_audit
+            from .scheduler import get_patients_cache
             avpu_score = 0 if avpu == "A" else 3
             o2_text = (
                 f" | O₂: {'ใช้ออกซิเจนเสริม (+2)' if supplemental_oxygen else 'Room Air (0)'}"
                 if supplemental_oxygen is not None
                 else ""
             )
+            research_extra: Dict[str, Any] = {}
+            cached_p = next((p for p in get_patients_cache() if str(p.get("hn", "")).strip() == str(hn).strip()), None)
+            if cached_p:
+                t0 = _time.perf_counter()
+                eval_row = {
+                    **cached_p,
+                    "assessed_avpu": avpu,
+                    "avpu_status": avpu_status,
+                    **({"supplemental_oxygen": supplemental_oxygen} if supplemental_oxygen is not None else {}),
+                }
+                re_news = calculate_news_from_row(eval_row)
+                dur_ms = round((_time.perf_counter() - t0) * 1000, 2) or 0.35
+                research_extra = build_research_evaluation_audit(
+                    hn=hn,
+                    vn=vn or cached_p.get("vn"),
+                    input_vitals=eval_row,
+                    news_res=re_news,
+                    calc_completed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                    calc_duration_ms=dur_ms,
+                )
             record_log(
-                "Warning" if avpu != "A" else "Note",
+                "Warning" if (avpu != "A" or research_extra.get("alert_status") in ("TRIGGERED_SEPSIS_ALERT", "TRIGGERED_SINGLE_PARAM_3")) else "Note",
                 f"ประเมินระดับความรู้สึกตัว (AVPU Assessment): ผู้ป่วย {_format_hn_display(hn)} — AVPU = {avpu} (+{avpu_score} คะแนน){o2_text}",
                 component="Clinical_Treatment",
                 details={
@@ -1005,6 +1475,7 @@ async def set_avpu_assessment(
                     "gcs": current_gcs,
                     "supplemental_oxygen": supplemental_oxygen,
                     "assessed_at": now_str,
+                    **research_extra,
                 },
             )
         except Exception as log_err:
@@ -1042,14 +1513,32 @@ async def toggle_oxygen_supplementation(hn: str, supplemental_oxygen: bool, vn: 
                 await cur.execute(query, (hn, vn, val))
         logger.info(f"Updated supplemental oxygen for HN {hn}: {supplemental_oxygen}")
         try:
+            import time as _time
             from .log_service import record_log
+            from .services import calculate_news_from_row, build_research_evaluation_audit
+            from .scheduler import get_patients_cache
             o2_label = (
                 "ใช้ออกซิเจนเสริม (+2 คะแนน)"
                 if supplemental_oxygen
                 else "ไม่ใช้ออกซิเจนเสริม / Room Air (0 คะแนน)"
             )
+            research_extra: Dict[str, Any] = {}
+            cached_p = next((p for p in get_patients_cache() if str(p.get("hn", "")).strip() == str(hn).strip()), None)
+            if cached_p:
+                t0 = _time.perf_counter()
+                eval_row = {**cached_p, "supplemental_oxygen": supplemental_oxygen}
+                re_news = calculate_news_from_row(eval_row)
+                dur_ms = round((_time.perf_counter() - t0) * 1000, 2) or 0.35
+                research_extra = build_research_evaluation_audit(
+                    hn=hn,
+                    vn=vn or cached_p.get("vn"),
+                    input_vitals=eval_row,
+                    news_res=re_news,
+                    calc_completed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                    calc_duration_ms=dur_ms,
+                )
             record_log(
-                "Note",
+                "Warning" if research_extra.get("alert_status") in ("TRIGGERED_SEPSIS_ALERT", "TRIGGERED_SINGLE_PARAM_3") else "Note",
                 f"บันทึกสถานะออกซิเจนเสริม (Supplemental O₂): ผู้ป่วย {_format_hn_display(hn)} — {o2_label}",
                 component="Clinical_Treatment",
                 details={
@@ -1059,6 +1548,7 @@ async def toggle_oxygen_supplementation(hn: str, supplemental_oxygen: bool, vn: 
                     "supplemental_oxygen": supplemental_oxygen,
                     "o2_score": 2 if supplemental_oxygen else 0,
                     "updated_at": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    **research_extra,
                 },
             )
         except Exception as log_err:

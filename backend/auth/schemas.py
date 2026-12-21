@@ -2,6 +2,7 @@
 Pydantic schemas for auth API requests and responses.
 """
 from datetime import datetime
+from typing import Optional
 from pydantic import BaseModel, field_validator
 from .models import UserRole
 
@@ -62,6 +63,7 @@ class ResetPasswordRequest(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    expires_at: Optional[datetime] = None
     user: "UserOut"
 
 

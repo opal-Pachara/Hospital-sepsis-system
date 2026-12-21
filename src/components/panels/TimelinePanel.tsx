@@ -328,8 +328,7 @@ export default function TimelinePanel() {
       }
       const isSkipped = cleanAction.startsWith('⏭ ข้าม');
       const stepLabel = isSkipped ? `ขั้นตอนที่ ${index + 1} (ข้าม)` : `ขั้นตอนที่ ${index + 1}`;
-      const actorStr = ' [ผู้ปฏิบัติ: ]';
-      return `[${time}] ${stepLabel}: ${cleanAction}${actorStr}`;
+      return `[${time}] ${stepLabel}: ${cleanAction}`;
     });
 
     const footer = '\n' + separator + `รวมดำเนินการทั้งหมด: ${treatmentEvents.length} ขั้นตอน`;

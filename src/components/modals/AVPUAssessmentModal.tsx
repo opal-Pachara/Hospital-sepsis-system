@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useRTSASStore, requiresInitialAvpuO2Gate } from '../../store/useRTSASStore';
 import type { AVPULevel, OxygenStatus } from '../../types';
 import { logClientEvent } from '../../utils/logHelpers';
@@ -8,13 +8,12 @@ export default function AVPUAssessmentModal() {
   const [submitting, setSubmitting] = useState(false);
   const [selectedO2, setSelectedO2] = useState<OxygenStatus>('unassessed');
   const [pendingAvpu, setPendingAvpu] = useState<AVPULevel | null>(null);
-  const [avpuExplicitlyPicked, setAvpuExplicitlyPicked] = useState(false);
 
   const isOpen = ui.modal.activeModal === 'avpu_assessment';
   const modalData = (ui.modal.modalData || {}) as {
     patientId?: string;
     hn?: string;
-    gcs?: number;
+    gcs?: number | null;
     patientName?: string;
     mode?: 'avpu' | 'oxygen';
     isInitialGate?: boolean;
@@ -29,26 +28,55 @@ export default function AVPUAssessmentModal() {
   const latestVitals = (pData as { latestVitals?: typeof patient extends { latestVitals: infer V } ? V : never } | undefined)?.latestVitals || patient?.latestVitals;
   const latestNews = pData?.latestNewsResult || patient?.latestNewsResult;
 
+  const lastLoggedPromptRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (isOpen && latestVitals) {
       setSelectedO2(latestVitals.oxygenSupplementation || 'unassessed');
-      const gcsVal = modalData.gcs ?? latestVitals.gcs ?? 15;
       if (latestVitals.avpuStatus === 'confirmed' && latestVitals.avpu) {
         setPendingAvpu(latestVitals.avpu);
-        setAvpuExplicitlyPicked(true);
-      } else if (gcsVal === 15) {
-        setPendingAvpu('A');
-        setAvpuExplicitlyPicked(false);
       } else {
         setPendingAvpu(null);
-        setAvpuExplicitlyPicked(false);
       }
     }
   }, [isOpen, patient?.id]);
 
+  // REQ-03: Log when AVPU / O2 assessment prompt is shown to clinician
+  useEffect(() => {
+    if (!isOpen || !patient) {
+      lastLoggedPromptRef.current = null;
+      return;
+    }
+    const modeLabel = modalData.mode === 'oxygen' ? 'oxygen' : 'avpu_o2';
+    const key = `${modeLabel}_${patient.hn}_${patient.vn || ''}`;
+    if (lastLoggedPromptRef.current === key) return;
+    lastLoggedPromptRef.current = key;
+
+    const promptMsg =
+      modalData.mode === 'oxygen'
+        ? 'ระบุการได้รับออกซิเจนเสริม (NEWS 2012) ก่อนสรุปผลคะแนน'
+        : 'ประเมินระดับความรู้สึกตัว (AVPU) และออกซิเจนเสริม (O₂) ก่อนเข้าหน้าประเมิน';
+    const cleanHn = patient.hn.toUpperCase().startsWith('HN') ? patient.hn.slice(2).trim() : patient.hn;
+    logClientEvent({
+      level: 'Note',
+      component: 'Alert_UI',
+      message: `แสดงหน้าต่างแจ้งเตือนขอประเมิน AVPU/O₂ ต่อผู้ใช้: ผู้ป่วย HN ${cleanHn} — ${promptMsg}`,
+      details: {
+        event: 'alert_displayed_to_user',
+        alert_type: 'avpu_o2_prompt',
+        alert_status: 'PROMPT_AVPU_O2_REQUIRED',
+        alert_reason: modalData.mode === 'oxygen' ? 'รอระบุสถานะออกซิเจนเสริม (O₂)' : 'รอประเมิน AVPU และออกซิเจนเสริม (O₂)',
+        alert_message_shown: promptMsg,
+        displayed_at: new Date().toISOString(),
+        hn: patient.hn,
+        vn: patient.vn || undefined,
+      },
+    });
+  }, [isOpen, patient?.hn, patient?.vn, modalData.mode, patient]);
+
   if (!isOpen) return null;
 
-  const gcs = modalData.gcs ?? latestVitals?.gcs ?? 15;
+  const gcs = modalData.gcs !== undefined ? modalData.gcs : (latestVitals?.gcs ?? null);
   const hn = patient?.hn ?? modalData.hn ?? '';
   const patientName = patient?.fullName ?? modalData.patientName ?? hn;
 
@@ -111,26 +139,23 @@ export default function AVPUAssessmentModal() {
     }
   };
 
-  const handleSelectAvpu = async (level: AVPULevel) => {
+  const handleSelectAvpu = (level: AVPULevel) => {
     if (!patient || submitting) return;
     setPendingAvpu(level);
-    setAvpuExplicitlyPicked(true);
-
-    if (selectedO2 === 'unassessed') {
-      return;
-    }
-
-    await submitCombinedAssessment(level, selectedO2);
   };
 
-  const handleSelectO2 = async (status: 'room_air' | 'supplemental') => {
+  const handleSelectO2 = (status: 'room_air' | 'supplemental') => {
     if (!patient || submitting) return;
     setSelectedO2(status);
+  };
 
+  const handleSubmit = async () => {
+    if (!patient || submitting) return;
     if (isOxygenOnlyMode) {
+      if (selectedO2 === 'unassessed') return;
       setSubmitting(true);
       try {
-        await toggleOxygenSupplementation(patient.id, status === 'supplemental');
+        await toggleOxygenSupplementation(patient.id, selectedO2 === 'supplemental');
         if (useRTSASStore.getState().ui.modal.activeModal === 'avpu_assessment') {
           closeModal();
         }
@@ -140,11 +165,27 @@ export default function AVPUAssessmentModal() {
       return;
     }
 
-    // Submit immediately if clinician explicitly chose an AVPU level in this modal
-    if (pendingAvpu && avpuExplicitlyPicked) {
-      await submitCombinedAssessment(pendingAvpu, status);
-    }
+    if (!pendingAvpu || selectedO2 === 'unassessed') return;
+    await submitCombinedAssessment(pendingAvpu, selectedO2);
   };
+
+  const isO2Selected = selectedO2 !== 'unassessed';
+  const isAvpuSelected = pendingAvpu !== null;
+  const canSubmit = isOxygenOnlyMode ? isO2Selected : isO2Selected && isAvpuSelected;
+
+  const submitButtonLabel = submitting
+    ? 'กำลังบันทึก...'
+    : isOxygenOnlyMode
+    ? isO2Selected
+      ? `💾 บันทึกสถานะออกซิเจน (${selectedO2 === 'supplemental' ? 'O₂ เสริม +2' : 'Room Air 0'})`
+      : 'กรุณาเลือกสถานะออกซิเจนเสริม (O₂)'
+    : !isO2Selected && !isAvpuSelected
+    ? 'กรุณาเลือก O₂ และระดับความรู้สึกตัว (AVPU)'
+    : !isO2Selected
+    ? 'กรุณาเลือกสถานะออกซิเจนเสริม (O₂)'
+    : !isAvpuSelected
+    ? 'กรุณาเลือกระดับความรู้สึกตัว (AVPU)'
+    : `💾 บันทึกผลประเมิน (AVPU: ${pendingAvpu}, ${selectedO2 === 'supplemental' ? 'O₂ เสริม +2' : 'Room Air 0'})`;
 
   const options: Array<{
     level: AVPULevel;
@@ -263,21 +304,19 @@ export default function AVPUAssessmentModal() {
               </h2>
               <div style={{ fontSize: '13px', color: '#94a3b8', marginTop: '2px' }}>
                 ผู้ป่วย: <span style={{ color: '#f8fafc', fontWeight: 600 }}>{patientName}</span>
-                {gcs !== undefined && (
-                  <span
-                    style={{
-                      marginLeft: '8px',
-                      background: 'rgba(249, 115, 22, 0.25)',
-                      color: '#fb923c',
-                      padding: '2px 8px',
-                      borderRadius: '6px',
-                      fontSize: '11px',
-                      fontWeight: 700,
-                    }}
-                  >
-                    HOSxP GCS: {gcs}
-                  </span>
-                )}
+                <span
+                  style={{
+                    marginLeft: '8px',
+                    background: gcs != null ? 'rgba(249, 115, 22, 0.25)' : 'rgba(148, 163, 184, 0.25)',
+                    color: gcs != null ? '#fb923c' : '#cbd5e1',
+                    padding: '2px 8px',
+                    borderRadius: '6px',
+                    fontSize: '11px',
+                    fontWeight: 700,
+                  }}
+                >
+                  {gcs != null ? `HOSxP GCS: ${gcs}` : 'HOSxP GCS: ยังไม่มีข้อมูล'}
+                </span>
               </div>
             </div>
           </div>
@@ -315,17 +354,15 @@ export default function AVPUAssessmentModal() {
           <span>
             {isOxygenOnlyMode
               ? baseVitalsScore === 3 || baseVitalsScore === 4
-                ? `ผู้ป่วยมีคะแนนเบื้องต้น ${baseVitalsScore} คะแนน (ช่วง 3–4 คะแนน) โปรดระบุว่าได้รับออกซิเจนเสริมหรือไม่ก่อนสรุปผล`
-                : `ผู้ป่วยมีคะแนนเบื้องต้น ${baseVitalsScore} คะแนน — โปรดระบุสถานะการได้รับออกซิเจนเสริม (O₂) เพื่อคำนวณ NEWS 2012 ให้ครบถ้วน`
-              : pendingAvpu && selectedO2 === 'unassessed'
-              ? avpuExplicitlyPicked
-                ? `เลือก AVPU [${pendingAvpu}] แล้ว — กรุณาระบุการได้รับออกซิเจนเสริม (O₂) ด้านล่างเพื่อเข้าสู่หน้าประเมิน`
-                : `GCS = ${gcs} (แนะนำ AVPU = ${pendingAvpu}) — กรุณาเลือกสถานะการได้รับออกซิเจนเสริม (O₂) แล้วกดยืนยันก่อนเข้าหน้าประเมิน`
-              : pendingAvpu && selectedO2 !== 'unassessed'
-              ? `เลือก AVPU [${pendingAvpu}] และ ${selectedO2 === 'supplemental' ? 'ใช้ออกซิเจนเสริม (+2)' : 'ไม่ใช้ออกซิเจนเสริม (0)'} พร้อมเข้าสู่หน้าประเมินแล้ว`
-              : selectedO2 !== 'unassessed'
-              ? 'เลือกสถานะ O₂ แล้ว — กรุณาเลือกระดับความรู้สึกตัว AVPU (A / V / P / U) เพื่อเข้าสู่หน้าประเมิน'
-              : `ผู้ป่วยมี GCS ${gcs} (< 15) — กรุณาประเมินทั้ง AVPU และออกซิเจนเสริม (O₂) ให้ครบถ้วนก่อนเข้าหน้าประเมิน`}
+                ? `ผู้ป่วยมีคะแนนเบื้องต้น ${baseVitalsScore} คะแนน (ช่วง 3–4 คะแนน) โปรดเลือกสถานะออกซิเจนเสริมแล้วกดปุ่มบันทึกด้านล่าง`
+                : `ผู้ป่วยมีคะแนนเบื้องต้น ${baseVitalsScore} คะแนน — โปรดเลือกสถานะการได้รับออกซิเจนเสริม (O₂) แล้วกดปุ่มบันทึกด้านล่าง`
+              : canSubmit
+              ? `เลือกครบแล้ว: AVPU [${pendingAvpu}] และ ${selectedO2 === 'supplemental' ? 'ใช้ออกซิเจนเสริม (+2)' : 'ไม่ใช้ออกซิเจนเสริม (0)'} — กดปุ่มบันทึกด้านล่างเพื่อเข้าสู่หน้าประเมิน`
+              : !isO2Selected && !isAvpuSelected
+              ? 'กรุณาเลือกทั้งสถานะออกซิเจนเสริม (O₂) และระดับความรู้สึกตัว (AVPU) ให้ครบ จากนั้นกดปุ่มบันทึกด้านล่าง'
+              : !isO2Selected
+              ? `เลือกระดับความรู้สึกตัว AVPU [${pendingAvpu}] แล้ว — เหลือเลือกสถานะออกซิเจนเสริม (O₂) แล้วกดปุ่มบันทึกด้านล่าง`
+              : `เลือกสถานะ O₂ (${selectedO2 === 'supplemental' ? 'ใช้ออกซิเจนเสริม' : 'Room Air'}) แล้ว — เหลือเลือกระดับความรู้สึกตัว (AVPU) แล้วกดปุ่มบันทึกด้านล่าง`}
           </span>
         </div>
 
@@ -333,6 +370,7 @@ export default function AVPUAssessmentModal() {
           /* Oxygen-Only Prompt Options (when GCS=15 and score is 3–4) */
           <div style={{ padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
             <button
+              type="button"
               disabled={submitting}
               onClick={() => handleSelectO2('room_air')}
               style={{
@@ -341,8 +379,9 @@ export default function AVPUAssessmentModal() {
                 justifyContent: 'space-between',
                 padding: '14px 18px',
                 borderRadius: '14px',
-                border: '2px solid #e2e8f0',
-                background: 'rgba(34, 197, 94, 0.08)',
+                border: selectedO2 === 'room_air' ? '2px solid #16a34a' : '2px solid #e2e8f0',
+                background: selectedO2 === 'room_air' ? 'rgba(34, 197, 94, 0.16)' : 'rgba(34, 197, 94, 0.08)',
+                boxShadow: selectedO2 === 'room_air' ? '0 4px 12px rgba(22, 163, 74, 0.18)' : 'none',
                 cursor: submitting ? 'not-allowed' : 'pointer',
                 textAlign: 'left',
                 transition: 'all 0.15s ease',
@@ -353,9 +392,9 @@ export default function AVPUAssessmentModal() {
                 e.currentTarget.style.boxShadow = '0 6px 16px rgba(0,0,0,0.06)';
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.borderColor = '#e2e8f0';
+                e.currentTarget.style.borderColor = selectedO2 === 'room_air' ? '#16a34a' : '#e2e8f0';
                 e.currentTarget.style.transform = 'translateY(0)';
-                e.currentTarget.style.boxShadow = 'none';
+                e.currentTarget.style.boxShadow = selectedO2 === 'room_air' ? '0 4px 12px rgba(22, 163, 74, 0.18)' : 'none';
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: 1 }}>
@@ -400,6 +439,7 @@ export default function AVPUAssessmentModal() {
             </button>
 
             <button
+              type="button"
               disabled={submitting}
               onClick={() => handleSelectO2('supplemental')}
               style={{
@@ -408,8 +448,9 @@ export default function AVPUAssessmentModal() {
                 justifyContent: 'space-between',
                 padding: '14px 18px',
                 borderRadius: '14px',
-                border: '2px solid #e2e8f0',
-                background: 'rgba(14, 165, 233, 0.08)',
+                border: selectedO2 === 'supplemental' ? '2px solid #0284c7' : '2px solid #e2e8f0',
+                background: selectedO2 === 'supplemental' ? 'rgba(14, 165, 233, 0.16)' : 'rgba(14, 165, 233, 0.08)',
+                boxShadow: selectedO2 === 'supplemental' ? '0 4px 12px rgba(2, 132, 199, 0.18)' : 'none',
                 cursor: submitting ? 'not-allowed' : 'pointer',
                 textAlign: 'left',
                 transition: 'all 0.15s ease',
@@ -420,9 +461,9 @@ export default function AVPUAssessmentModal() {
                 e.currentTarget.style.boxShadow = '0 6px 16px rgba(0,0,0,0.06)';
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.borderColor = '#e2e8f0';
+                e.currentTarget.style.borderColor = selectedO2 === 'supplemental' ? '#0284c7' : '#e2e8f0';
                 e.currentTarget.style.transform = 'translateY(0)';
-                e.currentTarget.style.boxShadow = 'none';
+                e.currentTarget.style.boxShadow = selectedO2 === 'supplemental' ? '0 4px 12px rgba(2, 132, 199, 0.18)' : 'none';
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: 1 }}>
@@ -490,9 +531,13 @@ export default function AVPUAssessmentModal() {
                 }}
               >
                 <span>💨 การได้รับออกซิเจนเสริม ณ เวลาประเมินสัญญาณชีพ</span>
-                {selectedO2 === 'unassessed' && (
+                {selectedO2 === 'unassessed' ? (
                   <span style={{ fontSize: '11px', color: '#d97706', fontWeight: 600 }}>
-                    {pendingAvpu ? '⚠️ กรุณาเลือกเพื่อสรุปผล' : 'ยังไม่ระบุ (เลือกพร้อมกันได้)'}
+                    ⚠️ ยังไม่ได้เลือก
+                  </span>
+                ) : (
+                  <span style={{ fontSize: '11px', color: '#16a34a', fontWeight: 700 }}>
+                    ✓ เลือกแล้ว
                   </span>
                 )}
               </div>
@@ -503,7 +548,7 @@ export default function AVPUAssessmentModal() {
                   onClick={() => handleSelectO2('room_air')}
                   style={{
                     flex: 1,
-                    padding: '8px 10px',
+                    padding: '9px 10px',
                     borderRadius: '10px',
                     border: selectedO2 === 'room_air' ? '2px solid #16a34a' : '1px solid #cbd5e1',
                     background: selectedO2 === 'room_air' ? '#dcfce7' : '#ffffff',
@@ -512,9 +557,10 @@ export default function AVPUAssessmentModal() {
                     fontSize: '12px',
                     cursor: submitting ? 'not-allowed' : 'pointer',
                     transition: 'all 0.15s ease',
+                    boxShadow: selectedO2 === 'room_air' ? '0 3px 8px rgba(22, 163, 74, 0.2)' : 'none',
                   }}
                 >
-                  🌿 ไม่ได้รับออกซิเจนเสริม (0 คะแนน)
+                  {selectedO2 === 'room_air' ? '✓ ' : ''}🌿 ไม่ได้รับออกซิเจนเสริม (0 คะแนน)
                 </button>
                 <button
                   type="button"
@@ -522,7 +568,7 @@ export default function AVPUAssessmentModal() {
                   onClick={() => handleSelectO2('supplemental')}
                   style={{
                     flex: 1,
-                    padding: '8px 10px',
+                    padding: '9px 10px',
                     borderRadius: '10px',
                     border: selectedO2 === 'supplemental' ? '2px solid #0284c7' : '1px solid #cbd5e1',
                     background: selectedO2 === 'supplemental' ? '#e0f2fe' : '#ffffff',
@@ -531,9 +577,10 @@ export default function AVPUAssessmentModal() {
                     fontSize: '12px',
                     cursor: submitting ? 'not-allowed' : 'pointer',
                     transition: 'all 0.15s ease',
+                    boxShadow: selectedO2 === 'supplemental' ? '0 3px 8px rgba(2, 132, 199, 0.2)' : 'none',
                   }}
                 >
-                  💨 ได้รับออกซิเจนเสริม (+2 คะแนน)
+                  {selectedO2 === 'supplemental' ? '✓ ' : ''}💨 ได้รับออกซิเจนเสริม (+2 คะแนน)
                 </button>
               </div>
             </div>
@@ -587,6 +634,19 @@ export default function AVPUAssessmentModal() {
                     <div>
                       <div style={{ fontSize: '16px', fontWeight: 700, color: '#1e293b', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                         <span>[{opt.level}] {opt.title}</span>
+                        {isSelectedPending && (
+                          <span style={{
+                            fontSize: '10px',
+                            fontWeight: 700,
+                            padding: '2px 7px',
+                            borderRadius: '6px',
+                            background: '#dbeafe',
+                            color: '#1d4ed8',
+                            border: '1px solid #93c5fd',
+                          }}>
+                            ✓ เลือกแล้ว
+                          </span>
+                        )}
                         {gcs === 15 && opt.level === 'A' && (
                           <span style={{
                             fontSize: '10px',
@@ -655,42 +715,30 @@ export default function AVPUAssessmentModal() {
           >
             ยกเลิก
           </button>
-          {!isOxygenOnlyMode && (
-            <button
-              id="btn-confirm-avpu-o2"
-              type="button"
-              disabled={submitting || !pendingAvpu || selectedO2 === 'unassessed'}
-              onClick={() => {
-                if (pendingAvpu && selectedO2 !== 'unassessed') {
-                  submitCombinedAssessment(pendingAvpu, selectedO2);
-                }
-              }}
-              style={{
-                padding: '9px 18px',
-                borderRadius: '10px',
-                border: 'none',
-                background:
-                  pendingAvpu && selectedO2 !== 'unassessed'
-                    ? 'linear-gradient(135deg, #2563eb, #1d4ed8)'
-                    : '#e2e8f0',
-                color: pendingAvpu && selectedO2 !== 'unassessed' ? '#ffffff' : '#94a3b8',
-                fontWeight: 700,
-                fontSize: '13px',
-                cursor:
-                  submitting || !pendingAvpu || selectedO2 === 'unassessed'
-                    ? 'not-allowed'
-                    : 'pointer',
-                boxShadow:
-                  pendingAvpu && selectedO2 !== 'unassessed'
-                    ? '0 4px 12px rgba(37, 99, 235, 0.25)'
-                    : 'none',
-              }}
-            >
-              {pendingAvpu && selectedO2 !== 'unassessed'
-                ? `✅ ยืนยันผล AVPU (${pendingAvpu}) + O₂ — เข้าสู่หน้าประเมิน`
-                : 'เลือก AVPU และ O₂ ให้ครบเพื่อเข้าประเมิน'}
-            </button>
-          )}
+          <button
+            id="btn-confirm-avpu-o2"
+            type="button"
+            disabled={submitting || !canSubmit}
+            onClick={handleSubmit}
+            style={{
+              padding: '10px 18px',
+              borderRadius: '10px',
+              border: 'none',
+              background: canSubmit
+                ? 'linear-gradient(135deg, #2563eb, #1d4ed8)'
+                : '#e2e8f0',
+              color: canSubmit ? '#ffffff' : '#64748b',
+              fontWeight: 700,
+              fontSize: '13px',
+              cursor: submitting || !canSubmit ? 'not-allowed' : 'pointer',
+              boxShadow: canSubmit
+                ? '0 4px 12px rgba(37, 99, 235, 0.3)'
+                : 'none',
+              transition: 'all 0.15s ease',
+            }}
+          >
+            {submitButtonLabel}
+          </button>
         </div>
       </div>
     </div>

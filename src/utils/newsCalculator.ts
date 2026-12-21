@@ -174,13 +174,13 @@ function formatDisplayValue(
         : 'Room Air';
     case 'avpu': {
       const isPending =
-        vitals.gcs < 15 &&
+        (vitals.gcs == null || vitals.gcs < 15) &&
         (vitals.isAvpuConfirmed === false || vitals.avpuStatus === 'pending_assessment');
       if (isPending) {
-        return `GCS ${vitals.gcs} (รอประเมิน AVPU)`;
+        return vitals.gcs != null ? `GCS ${vitals.gcs} (รอประเมิน AVPU)` : 'รอประเมิน AVPU';
       }
       const effectiveAvpu = vitals.gcs === 15 && !vitals.isAvpuConfirmed ? 'A' : (value ?? vitals.avpu);
-      return `${vitals.gcs ? `GCS ${vitals.gcs} ` : ''}(${effectiveAvpu})`;
+      return vitals.gcs != null ? `GCS ${vitals.gcs} (${effectiveAvpu})` : `${effectiveAvpu} (ประเมินโดยพยาบาล)`;
     }
     default:
       break;
@@ -329,9 +329,9 @@ export function calculateNEWS(vitals: VitalSigns): NEWSResult {
   );
 
   // 7. AVPU (NEWS 2012: GCS = 15 automatically scores A = 0 unless nurse explicitly changed AVPU;
-  // GCS < 15 requires nurse AVPU assessment A/V/P/U before assigning score)
+  // GCS < 15 or missing GCS requires nurse AVPU assessment A/V/P/U before assigning score)
   const isAvpuPending =
-    vitals.gcs < 15 &&
+    (vitals.gcs == null || vitals.gcs < 15) &&
     (vitals.isAvpuConfirmed === false || vitals.avpuStatus === 'pending_assessment');
 
   let avpuScore = 0;
@@ -391,10 +391,12 @@ export function calculateNEWS(vitals: VitalSigns): NEWSResult {
     };
   }
 
-  // Build pending clinical assessment list (AVPU for GCS < 15, and Supplemental O₂)
+  // Build pending clinical assessment list (AVPU for missing/GCS < 15, and Supplemental O₂)
   const pendingItems: string[] = [];
   if (isAvpuPending) {
-    pendingItems.push('รอประเมิน AVPU (GCS < 15)');
+    pendingItems.push(
+      vitals.gcs == null ? 'รอประเมิน AVPU (ยังไม่มีค่า GCS ใน HOSxP)' : 'รอประเมิน AVPU (GCS < 15)'
+    );
   }
   if (isOxygenPending) {
     pendingItems.push(
@@ -582,4 +584,61 @@ let _counter = 0;
 export function generateId(): string {
   _counter++;
   return `${Date.now()}-${_counter}-${Math.random().toString(36).substring(2, 9)}`;
+}
+
+// ---------------------------------------------------------------------------
+// NEWS Breakdown Formatting for Timeline / HIS Note
+// ---------------------------------------------------------------------------
+
+const SHORT_PARAM_LABELS: Record<NEWSParameterScore['parameter'], string> = {
+  respiratoryRate: 'RR',
+  spO2: 'SpO₂',
+  oxygenSupplementation: 'O₂',
+  temperature: 'Temp',
+  systolicBP: 'SBP',
+  heartRate: 'HR',
+  avpu: 'AVPU',
+};
+
+/**
+ * Formats the parameter-level breakdown of a NEWSResult into a concise parenthetical summary
+ * suitable for Timeline entries and HIS clinical notes.
+ *
+ * Examples:
+ * - Score 7: "(RR 26 bpm [+3], SpO₂ 92% [+2], Temp 38.5°C [+1], HR 105 bpm [+1])"
+ * - Score 0: "(สัญญาณชีพอยู่ในเกณฑ์ปกติทุกพารามิเตอร์)"
+ * - Incomplete: "(RR 26 bpm [+3]; ข้อมูลบางส่วนรอประเมิน)"
+ */
+export function formatNewsBreakdownSummary(newsResult: NEWSResult | null | undefined): string {
+  if (!newsResult || !Array.isArray(newsResult.breakdown) || newsResult.breakdown.length === 0) {
+    return '';
+  }
+
+  const scoredParts: string[] = [];
+  for (const item of newsResult.breakdown) {
+    if (item.score > 0) {
+      if (item.parameter === 'oxygenSupplementation') {
+        scoredParts.push(`O₂ เสริม [+${item.score}]`);
+      } else {
+        const shortLabel = SHORT_PARAM_LABELS[item.parameter] || item.label;
+        scoredParts.push(`${shortLabel} ${item.displayValue} [+${item.score}]`);
+      }
+    }
+  }
+
+  const isIncomplete = Boolean(
+    (newsResult.missingDataCount ?? 0) > 0 ||
+    newsResult.riskLevel === 'incomplete' ||
+    newsResult.isComplete === false
+  );
+
+  if (scoredParts.length > 0) {
+    return `(${scoredParts.join(', ')}${isIncomplete ? '; ข้อมูลบางส่วนรอประเมิน' : ''})`;
+  }
+
+  if (isIncomplete) {
+    return '(ข้อมูลบางส่วนรอประเมิน)';
+  }
+
+  return '(สัญญาณชีพอยู่ในเกณฑ์ปกติทุกพารามิเตอร์)';
 }

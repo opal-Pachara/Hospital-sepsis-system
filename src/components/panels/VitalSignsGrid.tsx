@@ -170,7 +170,7 @@ export default function VitalSignsGrid({ newsResult }: { newsResult: NEWSResult 
       return (idxA === -1 ? 99 : idxA) - (idxB === -1 ? 99 : idxB);
     });
 
-  const gcs = latestAssessment?.vitals?.gcs ?? selectedPatient?.latestVitals.gcs ?? 15;
+  const gcs = latestAssessment?.vitals?.gcs ?? selectedPatient?.latestVitals.gcs ?? null;
   const rawTreatmentAvpuStatus = selectedPatient?.treatmentStatus?.avpu_status as string | undefined;
   const hasExplicitAvpu = Boolean(
     latestAssessment?.vitals?.avpu ||
@@ -244,7 +244,9 @@ export default function VitalSignsGrid({ newsResult }: { newsResult: NEWSResult 
               <span style={{ fontSize: '24px', flexShrink: 0 }}>🧠</span>
               <div>
                 <div style={{ fontSize: '12.5px', fontWeight: 800, color: '#92400e', lineHeight: 1.35 }}>
-                  ผู้ป่วยมี GCS {gcs} (&lt; 15) จาก HOSxP — โปรดประเมิน AVPU เพิ่มเติม
+                  {gcs != null
+                    ? `ผู้ป่วยมี GCS ${gcs} (< 15) จาก HOSxP — โปรดประเมิน AVPU เพิ่มเติม`
+                    : 'ยังไม่มีค่า GCS จาก HOSxP — โปรดประเมิน AVPU เพิ่มเติม'}
                 </div>
                 <div style={{ fontSize: '10.5px', color: '#b45309', marginTop: '2px', lineHeight: 1.4 }}>
                   ระบบจะให้คะแนน AVPU (3 คะแนน) เมื่อพยาบาลประเมินและบันทึกผลในระบบเท่านั้น
@@ -353,10 +355,10 @@ export default function VitalSignsGrid({ newsResult }: { newsResult: NEWSResult 
                 color: '#0f172a',
               }}
             >
-              {gcs}
+              {gcs != null ? gcs : '—'}
             </div>
             <div style={{ fontSize: '9px', color: '#64748b' }}>
-              จาก HOSxP (เต็ม 15)
+              {gcs != null ? 'จาก HOSxP (เต็ม 15)' : 'ยังไม่มีข้อมูลใน HOSxP'}
             </div>
           </div>
         </div>

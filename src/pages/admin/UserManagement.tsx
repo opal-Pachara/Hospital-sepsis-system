@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRTSASStore } from '../../store/useRTSASStore';
 import { showToast } from '../../components/common/Toast';
+import { authFetch } from '../../utils/authSession';
 import { extractErrorMessage } from '../../utils/errorUtils';
 
 interface UserRecord {
@@ -52,7 +53,7 @@ export function UserManagement() {
   const loadUsers = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await fetch('/auth/users', { headers: authHeaders });
+      const res = await authFetch('/auth/users', { headers: authHeaders });
       if (res.ok) {
         const data = await res.json();
         setUsers(data);

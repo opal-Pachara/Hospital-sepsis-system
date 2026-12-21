@@ -407,3 +407,91 @@ body {
   border-radius: 2px;
 }
 
+/* ==========================================================================
+   Workflow Tabs — Elevated / Tactile Raised Buttons (Checklist & Timeline)
+   ========================================================================== */
+
+.workflow-tabs-bar {
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #e2e8f0;
+  border-bottom: 1px solid #cbd5e1;
+  flex-shrink: 0;
+}
+
+.workflow-tab-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px 16px;
+  min-height: 50px;
+  font-size: 15px;
+  font-weight: 700;
+  font-family: inherit;
+  color: #475569;
+  background: linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%);
+  border: 1.5px solid #cbd5e1;
+  border-bottom: 3px solid #94a3b8;
+  border-radius: 10px;
+  cursor: pointer;
+  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.08);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.workflow-tab-btn:hover {
+  color: #1d4ed8;
+  background: linear-gradient(180deg, #ffffff 0%, #eff6ff 100%);
+  border-color: #93c5fd;
+  border-bottom-color: #3b82f6;
+  transform: translateY(-2px);
+  box-shadow: 0 6px 14px -2px rgba(37, 99, 235, 0.22), 0 2px 4px rgba(15, 23, 42, 0.06);
+}
+
+.workflow-tab-btn:active {
+  transform: translateY(1px);
+  border-bottom-width: 2px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
+}
+
+.workflow-tab-btn--active {
+  color: #ffffff;
+  background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+  border: 1.5px solid #1d4ed8;
+  border-bottom: 4px solid #1e40af;
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px -3px rgba(37, 99, 235, 0.42), 0 2px 6px rgba(30, 64, 175, 0.2);
+}
+
+.workflow-tab-btn--active:hover {
+  color: #ffffff;
+  background: linear-gradient(180deg, #60a5fa 0%, #2563eb 100%);
+  border-color: #1d4ed8;
+  border-bottom-color: #1e3a8a;
+  transform: translateY(-2px);
+  box-shadow: 0 8px 18px -3px rgba(37, 99, 235, 0.5), 0 3px 6px rgba(30, 64, 175, 0.24);
+}
+
+.workflow-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 6px;
+  padding: 2px 9px;
+  min-width: 24px;
+  height: 22px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 800;
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.workflow-tab-btn--active .workflow-tab-badge {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
+

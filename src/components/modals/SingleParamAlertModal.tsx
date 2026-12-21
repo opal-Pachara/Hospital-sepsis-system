@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import type { Patient } from '../../types';
 import { useRTSASStore } from '../../store/useRTSASStore';
 import { maskHN } from '../../utils/hnMask';
@@ -73,25 +74,67 @@ export function resolveSingleParamAlertTarget(
 
 export default function SingleParamAlertModal() {
   const { ui, closeModal, patients, selectedPatient, selectPatient, openModal } = useRTSASStore();
+  const lastLoggedKeyRef = useRef<string | null>(null);
 
-  if (ui.modal.activeModal !== 'single_param_alert') return null;
+  const isSingleOpen = ui.modal.activeModal === 'single_param_alert';
+  const data = (isSingleOpen ? ui.modal.modalData : null) as SingleParamModalData | null;
 
-  const data = ui.modal.modalData as SingleParamModalData | null;
-
-  if (!data) return null;
-
-  const { patient, alertNewsScore, targetHn, targetPatientId } = resolveSingleParamAlertTarget(
-    data,
-    patients,
-    selectedPatient
-  );
+  const resolved = isSingleOpen && data
+    ? resolveSingleParamAlertTarget(data, patients, selectedPatient)
+    : { patient: undefined, alertNewsScore: 0, targetHn: '', targetPatientId: '' };
+  const { patient, alertNewsScore, targetHn, targetPatientId } = resolved;
 
   const breakdownItems = filterDisplayBreakdownItems(patient?.latestNewsResult?.breakdown);
   const criticalParams = breakdownItems.filter((p) => p.score === 3);
 
+  // REQ-03: Record receipt of the exact Single-Parameter (+3) alert message displayed to user
+  useEffect(() => {
+    if (!isSingleOpen || !data || !targetHn) {
+      lastLoggedKeyRef.current = null;
+      return;
+    }
+    const key = `single3_${targetHn}_${alertNewsScore}`;
+    if (lastLoggedKeyRef.current === key) return;
+    lastLoggedKeyRef.current = key;
+
+    const critText = criticalParams
+      .map((c) => `${PARAM_LABELS_TH[c.parameter] || c.label}: ${c.displayValue} (+3)`)
+      .join(', ');
+    const alertMsgShown = `แจ้งเตือนพารามิเตอร์วิกฤต (+3 คะแนน): ${critText || 'พบพารามิเตอร์วิกฤต'} (NEWS รวม = ${alertNewsScore} คะแนน)`;
+    const cleanHn = targetHn.toUpperCase().startsWith('HN') ? targetHn.slice(2).trim() : targetHn;
+
+    logClientEvent({
+      level: 'Warning',
+      component: 'Alert_UI',
+      message: `แสดงข้อความแจ้งเตือนพารามิเตอร์วิกฤต (+3) ต่อผู้ใช้: ผู้ป่วย HN ${cleanHn} — ${alertMsgShown}`,
+      details: {
+        event: 'alert_displayed_to_user',
+        alert_type: 'single_param_alert',
+        alert_status: 'TRIGGERED_SINGLE_PARAM_3',
+        alert_reason: critText || 'พารามิเตอร์เดี่ยว +3 คะแนน',
+        alert_message_shown: alertMsgShown,
+        displayed_at: new Date().toISOString(),
+        hn: targetHn,
+        vn: patient?.vn || undefined,
+        news_score: alertNewsScore,
+        critical_parameters: criticalParams.map((c) => c.parameter),
+      },
+    });
+  }, [isSingleOpen, data, targetHn, alertNewsScore, patient?.vn, criticalParams]);
+
+  if (!isSingleOpen || !data) return null;
+
   const dismissSingleAlert = () => {
     if (targetHn) {
       useRTSASStore.getState().markAlertDismissed(targetHn, `single3_${targetHn}`);
+      // REQ-02: Broadcast single-param dismissal centrally so other devices close the alert immediately
+      if (typeof window !== 'undefined') {
+        fetch('/api/treatment-status/dismiss-single-param', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hn: targetHn, vn: patient?.vn || null }),
+        }).catch(() => {});
+      }
     }
   };
 

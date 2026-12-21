@@ -219,6 +219,38 @@ class TestServicesNEWS(unittest.TestCase):
         self.assertEqual(res.totalScore, 0)
         self.assertEqual(res.riskLevel, 'incomplete')
 
+    def test_format_news_breakdown_summary(self):
+        from backend.services import format_news_breakdown_summary
+
+        high_res = calculate_news_from_row({
+            'resp_rate': 26,          # +3
+            'spo2': 92,               # +2
+            'temperature': 38.5,      # +1
+            'sbp': 120,               # 0
+            'heart_rate': 105,        # +1
+            'gcs': 15,                # 0
+            'supplemental_oxygen': 0, # 0
+        })
+        summary = format_news_breakdown_summary(high_res)
+        self.assertIn('RR 26 bpm [+3]', summary)
+        self.assertIn('SpO₂ 92% [+2]', summary)
+        self.assertIn('Temp 38.5°C [+1]', summary)
+        self.assertIn('HR 105 bpm [+1]', summary)
+
+        normal_res = calculate_news_from_row({
+            'resp_rate': 18,
+            'spo2': 99,
+            'temperature': 37.0,
+            'sbp': 120,
+            'heart_rate': 75,
+            'gcs': 15,
+            'supplemental_oxygen': 0,
+        })
+        self.assertEqual(
+            format_news_breakdown_summary(normal_res),
+            '(สัญญาณชีพอยู่ในเกณฑ์ปกติทุกพารามิเตอร์)',
+        )
+
 
 class TestServicesTimeParsing(unittest.TestCase):
     def test_parse_db_time_timedelta(self):

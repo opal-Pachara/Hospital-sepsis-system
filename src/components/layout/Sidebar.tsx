@@ -117,12 +117,17 @@ function PatientCard({ patient, isSelected }: { patient: Patient; isSelected: bo
   const isHighRisk = patient.currentRiskLevel === 'high' || patient.hasSepsisAlert;
   const isComplete = patient.latestNewsResult?.isComplete !== false;
 
-  const avpuStatus =
-    patient.treatmentStatus?.avpu_status ??
-    patient.latestVitals.avpuStatus ??
-    (patient.latestVitals.gcs === 15 ? 'confirmed' : 'pending_assessment');
+  const rawAvpuSt = (patient.treatmentStatus?.avpu_status ?? patient.latestVitals.avpuStatus) as string | undefined;
+  const isAvpuConfirmed =
+    rawAvpuSt === 'confirmed' ||
+    rawAvpuSt === 'assessed' ||
+    rawAvpuSt === 'confirmed_alert' ||
+    Boolean(patient.treatmentStatus?.assessed_avpu) ||
+    Boolean(patient.assessedAvpu) ||
+    patient.latestVitals.isAvpuConfirmed === true ||
+    patient.latestVitals.gcs === 15;
   const isAvpuPending =
-    avpuStatus === 'pending_assessment' || Boolean(patient.latestNewsResult?.needsAvpuPrompt);
+    !isAvpuConfirmed || Boolean(patient.latestNewsResult?.needsAvpuPrompt);
   const needsOxygenPrompt = Boolean(patient.latestNewsResult?.needsOxygenPrompt);
 
   const isMissingData =
@@ -278,7 +283,7 @@ function PatientCard({ patient, isSelected }: { patient: Patient; isSelected: bo
       {!isHighRisk && isMissingData && (
         <div style={{ fontSize: '9px', color: '#94a3b8', marginLeft: '8px', marginTop: '2px' }}>
           {isAvpuPending
-            ? `GCS ${patient.latestVitals.gcs ?? '?'}: รอเลือก AVPU`
+            ? (patient.latestVitals.gcs != null ? `GCS ${patient.latestVitals.gcs}: รอเลือก AVPU` : 'ไม่มีค่า GCS: รอประเมิน AVPU')
             : needsOxygenPrompt
             ? `คะแนน ${patient.latestNewsScore}*: รอระบุออกซิเจนเสริม`
             : `ขาดข้อมูล: ${patient.latestNewsResult?.missingDataCount} รายการ`}

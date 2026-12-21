@@ -409,8 +409,8 @@ describe('Historical Patient Record Locking & Audit Trail', () => {
   });
 });
 
-describe('Cross-day active patient retention in store', () => {
-  it('retains unfinished previous-day active patient when setPatients only receives today arrivals', () => {
+describe('Midnight day-by-day patient reset in store', () => {
+  it('clears all previous-day patients (including active ones) when setPatients receives today arrivals', () => {
     const yesterdayIso = new Date(Date.now() - 26 * 3600 * 1000).toISOString();
     const prevDayActive: Patient = {
       ...mockActiveTodayPatient,
@@ -487,19 +487,18 @@ describe('Cross-day active patient retention in store', () => {
       },
     });
 
-    // Simulate midnight/next-day poll returning only today's arrival
+    // Simulate midnight/next-day poll returning strictly today's arrival
     useRTSASStore.getState().setPatients([todayArrival]);
 
-    const idsAfter = useRTSASStore.getState().patients.map((p) => p.id);
-    expect(idsAfter).toContain('P_TODAY_NEW_1');
-    expect(idsAfter).toContain('P_XDAY_ACT_1');
-    expect(idsAfter).not.toContain('P_XDAY_IDLE_1');
-    expect(idsAfter).not.toContain('P_XDAY_ARCH_1');
+    const stateAfter = useRTSASStore.getState();
+    const idsAfter = stateAfter.patients.map((p) => p.id);
+    expect(idsAfter).toEqual(['P_TODAY_NEW_1']);
+    expect(stateAfter.selectedPatient).toBeNull();
   });
 
-  it('drops previous-day active patient on next setPatients poll after completeTreatment or ruleOutSepsis', () => {
+  it('resetForNewDay clears previous-day working state while preserving historical archive entries', () => {
     const yesterdayIso = new Date(Date.now() - 28 * 3600 * 1000).toISOString();
-    const prevDayCompleteTarget: Patient = {
+    const prevDayActive: Patient = {
       ...mockActiveTodayPatient,
       id: 'P_XDAY_FIN_1',
       hn: '900011',
@@ -512,31 +511,14 @@ describe('Cross-day active patient retention in store', () => {
         sepsis_ruled_out: false,
       },
     };
-    const prevDayRuleOutTarget: Patient = {
-      ...mockActiveTodayPatient,
-      id: 'P_XDAY_FIN_2',
-      hn: '900012',
-      arrivalTime: yesterdayIso,
-      treatmentStatus: {
-        hn: '900012',
-        acknowledged: true,
-        doctor_confirmed: false,
-        treatment_completed: false,
-        sepsis_ruled_out: false,
-      },
-    };
-    const todayArrival: Patient = {
-      ...mockActiveTodayPatient,
-      id: 'P_TODAY_NEW_2',
-      hn: '900100',
-      arrivalTime: new Date().toISOString(),
-    };
 
     useRTSASStore.setState({
-      patients: [prevDayCompleteTarget, prevDayRuleOutTarget],
-      selectedPatient: prevDayCompleteTarget,
+      patients: [prevDayActive],
+      selectedPatient: prevDayActive,
       treatmentCompleted: false,
       sepsisRuledOut: false,
+      pendingAlerts: [{ hn: '900011', newsScore: 7, timestamp: yesterdayIso }],
+      dismissedAlertKeys: { '900011': true },
       patientData: {
         P_XDAY_FIN_1: {
           checklist: [],
@@ -556,7 +538,7 @@ describe('Cross-day active patient retention in store', () => {
           treatmentCompleted: false,
           sepsisRuledOut: false,
         },
-        P_XDAY_FIN_2: {
+        HIST_ARCH_1: {
           checklist: [],
           timeline: [],
           countdownTimer: {
@@ -569,25 +551,23 @@ describe('Cross-day active patient retention in store', () => {
             isCritical: false,
           },
           assessmentSchedule: null,
-          acknowledged: true,
-          treatmentCompleted: false,
+          isHistoricalArchive: true,
+          treatmentCompleted: true,
           sepsisRuledOut: false,
         },
       },
     });
 
-    // Complete first patient, select second patient and rule out sepsis
-    useRTSASStore.getState().completeTreatment('Dr. Morning');
-    useRTSASStore.getState().selectPatient('P_XDAY_FIN_2');
-    useRTSASStore.getState().ruleOutSepsis('Dr. Morning');
+    // Execute midnight reset
+    useRTSASStore.getState().resetForNewDay('2026-12-11');
 
-    expect(useRTSASStore.getState().patientData.P_XDAY_FIN_1.treatmentCompleted).toBe(true);
-    expect(useRTSASStore.getState().patientData.P_XDAY_FIN_2.sepsisRuledOut).toBe(true);
-
-    // Subsequent backend poll omits finished previous-day cases -> store removes both
-    useRTSASStore.getState().setPatients([todayArrival]);
-    const remainingIds = useRTSASStore.getState().patients.map((p) => p.id);
-    expect(remainingIds).toEqual(['P_TODAY_NEW_2']);
+    const stateAfter = useRTSASStore.getState();
+    expect(stateAfter.patients).toEqual([]);
+    expect(stateAfter.selectedPatient).toBeNull();
+    expect(stateAfter.pendingAlerts).toEqual([]);
+    expect(stateAfter.dismissedAlertKeys).toEqual({});
+    expect(stateAfter.patientData.P_XDAY_FIN_1).toBeUndefined();
+    expect(stateAfter.patientData.HIST_ARCH_1?.isHistoricalArchive).toBe(true);
   });
 
   it('isHistoricalPatient checks both patient.id and patient.hn keys without misclassifying active cases', () => {

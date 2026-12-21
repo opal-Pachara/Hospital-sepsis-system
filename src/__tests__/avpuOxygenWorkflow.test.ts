@@ -565,5 +565,69 @@ describe('NEWS 2012 AVPU Consciousness Assessment & Supplemental Oxygen Workflow
       useRTSASStore.getState().selectPatient('000999111');
       expect(useRTSASStore.getState().ui.modal.activeModal).toBe('single_param_alert');
     });
+
+    it('supports null GCS from HOSxP, scores nurse-assessed AVPU immediately, and protects state during 10s polling', async () => {
+      const nullGcsVitals: VitalSigns = {
+        ...baseVitals,
+        gcs: null,
+        avpu: 'A',
+        isAvpuConfirmed: false,
+        avpuStatus: 'pending_assessment',
+        oxygenSupplementation: 'unassessed',
+      };
+
+      // 1. Null GCS without assessment -> pending AVPU prompt
+      const pendingNews = calculateNEWS(nullGcsVitals);
+      expect(pendingNews.riskLevel).toBe('incomplete');
+      expect(pendingNews.needsAvpuPrompt).toBe(true);
+
+      // 2. Nurse assesses AVPU = 'V' (+3) and Room Air (0) even while GCS is null -> scores immediately!
+      const assessedNews = calculateNEWS({
+        ...nullGcsVitals,
+        avpu: 'V',
+        isAvpuConfirmed: true,
+        avpuStatus: 'confirmed',
+        oxygenSupplementation: 'room_air',
+      });
+      expect(assessedNews.totalScore).toBe(3);
+      expect(assessedNews.isComplete).toBe(true);
+      expect(assessedNews.hasSingleParameterAlert).toBe(true);
+
+      // 3. 10-second polling (setPatients) with unassessed HOSxP payload must NOT overwrite nurse's just-saved AVPU/O2
+      const hosxpPatient: Patient = {
+        id: 'p-hosxp-null',
+        hn: 'HN-HOSXP-NULL',
+        vn: 'VN-HOSXP-NULL',
+        fullName: 'HN****NULL',
+        age: 55,
+        gender: 'male',
+        triageLevel: 'non_urgent',
+        arrivalTime: new Date().toISOString(),
+        chiefComplaint: 'ไข้สูง',
+        allergies: [],
+        currentRiskLevel: 'incomplete',
+        latestNewsScore: 0,
+        latestVitals: nullGcsVitals,
+        latestNewsResult: pendingNews,
+        hasSepsisAlert: false,
+        attendingPhysician: null,
+        primaryNurse: null,
+        location: 'ER',
+        treatmentStatus: null,
+        avpuStatus: 'pending_assessment',
+        assessedAvpu: null,
+      };
+
+      useRTSASStore.setState({ patients: [hosxpPatient], selectedPatient: hosxpPatient });
+      await useRTSASStore.getState().assessAVPU('p-hosxp-null', 'V', false);
+
+      // Simulate stale 10s poll arriving from server with unassessed O2/AVPU
+      useRTSASStore.getState().setPatients([{ ...hosxpPatient }]);
+      const afterPoll = useRTSASStore.getState().patients.find((p) => p.id === 'p-hosxp-null');
+      expect(afterPoll?.latestVitals.isAvpuConfirmed).toBe(true);
+      expect(afterPoll?.latestVitals.avpu).toBe('V');
+      expect(afterPoll?.latestVitals.oxygenSupplementation).toBe('room_air');
+      expect(afterPoll?.latestNewsScore).toBe(3);
+    });
   });
 });

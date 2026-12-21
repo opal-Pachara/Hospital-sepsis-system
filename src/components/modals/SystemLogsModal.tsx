@@ -3,6 +3,8 @@ import {
   LOG_CATEGORIES,
   extractLogSummaryBadges,
   exportLogsAsCSV,
+  exportResearchEvidenceCSV,
+  exportDataIntegrityLogsCSV,
   exportLogsAsJSON,
   type LogCategory,
   type LogSummaryBadge,
@@ -631,6 +633,48 @@ export default function SystemLogsModal({ isOpen, onClose }: SystemLogsModalProp
                 }}
               >
                 <span>{isLoading ? '⏳' : '🔄'}</span> รีเฟรช
+              </button>
+
+              <button
+                type="button"
+                id="btn-export-research-csv"
+                onClick={() => exportResearchEvidenceCSV(logs)}
+                disabled={logs.length === 0}
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: '8px',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  background: '#7c2d12',
+                  color: '#fff7ed',
+                  border: '1px solid #c2410c',
+                  cursor: logs.length === 0 ? 'not-allowed' : 'pointer',
+                  opacity: logs.length === 0 ? 0.5 : 1,
+                }}
+                title="ส่งออกหลักฐานการวิจัย 5 องค์ประกอบ (เวลา, ข้อมูลนำเข้า, คะแนน NEWS, สถานะแจ้งเตือน, ข้อความที่แสดง)"
+              >
+                📊 หลักฐานวิจัย (CSV)
+              </button>
+
+              <button
+                type="button"
+                id="btn-export-data-integrity-csv"
+                onClick={() => exportDataIntegrityLogsCSV(logs)}
+                disabled={logs.length === 0}
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: '8px',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  background: '#4c1d95',
+                  color: '#f5f3ff',
+                  border: '1px solid #7c3aed',
+                  cursor: logs.length === 0 ? 'not-allowed' : 'pointer',
+                  opacity: logs.length === 0 ? 0.5 : 1,
+                }}
+                title="ส่งออกบันทึก Data Integrity (เวลาดึงข้อมูล, ค่าที่ดึงจาก HOSxP, ความครบถ้วน, เหตุผิดปกติ) เป็น CSV"
+              >
+                📥 Data Integrity (CSV)
               </button>
 
               <button

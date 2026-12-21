@@ -18,8 +18,8 @@ export type AVPUAssessmentStatus = 'pending_confirmation' | 'pending_assessment'
  * GCS 4-8 = P (Pain, +3 points)
  * GCS 3 = U (Unresponsive, +3 points)
  */
-export function gcsToAVPU(gcs: number): AVPULevel {
-  if (gcs >= 15) return 'A';
+export function gcsToAVPU(gcs: number | null | undefined): AVPULevel {
+  if (gcs == null || gcs >= 15) return 'A';
   if (gcs >= 9) return 'V';
   if (gcs >= 4) return 'P';
   return 'U';
@@ -95,8 +95,8 @@ export interface VitalSigns {
   /** Heart rate (beats per minute) */
   heartRate: number | null;
 
-  /** GCS score (3-15) — auto-converted to AVPU for NEWS scoring */
-  gcs: number;
+  /** GCS score (3-15) or null if unrecorded in HOSxP — auto-converted to AVPU for NEWS scoring */
+  gcs: number | null;
 
   /** Derived AVPU level from GCS (computed, not stored directly) */
   avpu: AVPULevel;
@@ -261,6 +261,9 @@ export interface TreatmentStatus {
   treatment_completed_by?: string | null;
   sepsis_ruled_out: boolean;
   checklist_json?: string | null;
+  assessment_schedule_json?: string | null;
+  timeline_json?: string | null;
+  single_param_dismissed?: boolean;
   avpu_status?: AVPUAssessmentStatus;
   assessed_avpu?: AVPULevel | null;
   avpu_assessed_at?: string | null;

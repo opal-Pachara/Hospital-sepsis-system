@@ -39,8 +39,9 @@ services:
       - "3307:3306"
     volumes:
       - auth_db_data:/var/lib/mysql
+      - ./backend/init_docker_mysql.sql:/docker-entrypoint-initdb.d/01-init-rtsas.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "rtsas", "-prtsas"]
+      test: ["CMD-SHELL", "mysqladmin ping --protocol=TCP -h 127.0.0.1 -u rtsas -p\"$$MYSQL_PASSWORD\""]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -67,6 +68,7 @@ services:
       TZ: Asia/Bangkok
       # 1. การเชื่อมต่อ Auth DB ภายในเครือข่าย Docker
       AUTH_DB_URL: mysql+pymysql://rtsas:${AUTH_DB_PASSWORD:-rtsas}@auth_db:3306/rtsas_auth
+      AUTH_DB_ROOT_PASSWORD: ${AUTH_DB_ROOT_PASSWORD:-rtsas_root}
 
       # 2. ความปลอดภัย JWT สำหรับ Token Login
       JWT_SECRET: ${JWT_SECRET:-CHANGE_ME_BEFORE_DEPLOY}
@@ -81,11 +83,11 @@ services:
       DB_MIN_CONNECTIONS: ${DB_MIN_CONNECTIONS:-1}
       DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-10}
 
-      # 4. การเชื่อมต่อฐานข้อมูล Dashboard (บันทึกและติดตามสถานะการรักษา)
-      DASHBOARD_DB_HOST: ${DASHBOARD_DB_HOST:-host.docker.internal}
+      # 4. การเชื่อมต่อฐานข้อมูล Dashboard (รันอยู่ใน Docker Container rtsas_auth_db เท่านั้น — ห้ามชี้ไปที่ HOSxP)
+      DASHBOARD_DB_HOST: ${DASHBOARD_DB_HOST:-auth_db}
       DASHBOARD_DB_PORT: ${DASHBOARD_DB_PORT:-3306}
-      DASHBOARD_DB_USER: ${DASHBOARD_DB_USER:-root}
-      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:-12345678}
+      DASHBOARD_DB_USER: ${DASHBOARD_DB_USER:-rtsas}
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:-rtsas}
       DASHBOARD_DB_NAME: ${DASHBOARD_DB_NAME:-rtsas_dashboard}
       DASHBOARD_DB_MIN_CONNECTIONS: ${DASHBOARD_DB_MIN_CONNECTIONS:-1}
       DASHBOARD_DB_MAX_CONNECTIONS: ${DASHBOARD_DB_MAX_CONNECTIONS:-5}

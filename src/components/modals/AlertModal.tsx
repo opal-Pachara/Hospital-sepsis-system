@@ -1,5 +1,8 @@
+import { useEffect, useRef } from 'react';
 import { useRTSASStore, requiresInitialAvpuO2Gate } from '../../store/useRTSASStore';
 import { maskHN } from '../../utils/hnMask';
+import { logClientEvent } from '../../utils/logHelpers';
+import { formatNewsBreakdownSummary } from '../../utils/newsCalculator';
 
 export const PARAM_LABELS_TH: Record<string, string> = {
   respiratoryRate: 'อัตราการหายใจ (RR)',
@@ -106,26 +109,58 @@ export interface AlertModalContentProps {
 
 export default function AlertModal() {
   const { ui, closeModal, selectedPatient, pendingAlerts, selectPatient } = useRTSASStore();
+  const lastLoggedAlertKeyRef = useRef<string | null>(null);
 
-  if (ui.modal.activeModal !== 'alert') return null;
-
-  const data = ui.modal.modalData as {
+  const isAlertOpen = ui.modal.activeModal === 'alert';
+  const data = (isAlertOpen ? ui.modal.modalData : null) as {
     newsScore: number;
     patientName?: string;
     hn?: string;
   } | null;
 
-  if (!data) return null;
-
-  // Use modal data as primary source (patient may not be selected when alert queued)
-  const alertHN = data.hn || data.patientName || '';
-  const alertNewsScore = data.newsScore;
-
-  // Try to find the alerted patient in the list
-  const alertedPatient = useRTSASStore.getState().patients.find(
-    (p) => p.hn === alertHN || p.id === alertHN || (data.patientName && p.fullName === data.patientName)
-  );
+  const alertHN = data ? (data.hn || data.patientName || '') : '';
+  const alertNewsScore = data?.newsScore ?? 0;
+  const alertedPatient = isAlertOpen && data
+    ? useRTSASStore.getState().patients.find(
+        (p) => p.hn === alertHN || p.id === alertHN || (data.patientName && p.fullName === data.patientName)
+      )
+    : undefined;
   const patient = alertedPatient ?? selectedPatient;
+
+  // REQ-03: Record receipt of the exact Sepsis alert message shown on screen to the user
+  useEffect(() => {
+    if (!isAlertOpen || !data || !alertHN) {
+      lastLoggedAlertKeyRef.current = null;
+      return;
+    }
+    const logKey = `sepsis_${alertHN}_${alertNewsScore}`;
+    if (lastLoggedAlertKeyRef.current === logKey) return;
+    lastLoggedAlertKeyRef.current = logKey;
+
+    const breakdownSummary = formatNewsBreakdownSummary(patient?.latestNewsResult);
+    const alertMsgShown = `แจ้งเตือน — เสี่ยงติดเชื้อในกระแสเลือด (NEWS = ${alertNewsScore} คะแนน)${breakdownSummary ? ` ${breakdownSummary}` : ''}`;
+    const cleanHn = alertHN.toUpperCase().startsWith('HN') ? alertHN.slice(2).trim() : alertHN;
+
+    logClientEvent({
+      level: 'Warning',
+      component: 'Alert_UI',
+      message: `แสดงข้อความแจ้งเตือน Sepsis ต่อผู้ใช้: ผู้ป่วย HN ${cleanHn} — ${alertMsgShown}`,
+      details: {
+        event: 'alert_displayed_to_user',
+        alert_type: 'sepsis_alert',
+        alert_status: 'TRIGGERED_SEPSIS_ALERT',
+        alert_reason: `NEWS >= 5 (${alertNewsScore} คะแนน)`,
+        alert_message_shown: alertMsgShown,
+        displayed_at: new Date().toISOString(),
+        hn: patient?.hn || alertHN,
+        vn: patient?.vn || undefined,
+        news_score: alertNewsScore,
+        risk_level: patient?.currentRiskLevel || 'high',
+      },
+    });
+  }, [isAlertOpen, alertHN, alertNewsScore, patient?.hn, patient?.vn, patient?.currentRiskLevel, patient?.latestNewsResult, data]);
+
+  if (!isAlertOpen || !data) return null;
 
   const advanceQueue = () => {
     const targetHn = alertedPatient?.hn ?? alertHN;

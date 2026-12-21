@@ -396,7 +396,7 @@ export default memo(function TreatedDashboard({
     const sep = '='.repeat(60) + '\n';
     const meta = `วันที่รับบริการ: ${formatThaiDate(selectedTimelineCase.arrival_date)} เวลา ${selectedTimelineCase.arrival_time} น.\n` +
       `คะแนน NEWS: ${selectedTimelineCase.news_score} (${selectedTimelineCase.risk_level.toUpperCase()}) | อาการสำคัญ: ${selectedTimelineCase.chief_complaint || 'ไม่ระบุ'}\n` +
-      `ผลลัพธ์: ${selectedTimelineCase.outcome_label} | ผู้ปฏิบัติ: \n` + sep;
+      `ผลลัพธ์: ${selectedTimelineCase.outcome_label}\n` + sep;
 
     const lines = timelineEvents.map((ev, i) => {
       const timeStr = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '--:--:--';
@@ -415,7 +415,7 @@ export default memo(function TreatedDashboard({
           cleanAction = '✓ แพทย์ยืนยันภาวะติดเชื้อในกระแสเลือด';
         }
       }
-      return `[${timeStr}] ขั้นตอนที่ ${i + 1}: ${cleanAction} [ผู้ปฏิบัติ: ]`;
+      return `[${timeStr}] ขั้นตอนที่ ${i + 1}: ${cleanAction}`;
     });
 
     const fullText = header + meta + lines.join('\n') + '\n' + sep + `รวมดำเนินการ: ${timelineEvents.length} ขั้นตอน`;

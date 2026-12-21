@@ -59,21 +59,32 @@ function DoctorConfirmButton({ item, phaseUnlocked }: { item: ChecklistItem; pha
         margin: '8px 12px', padding: '12px', borderRadius: '10px',
         background: '#f0fdf4', border: '2px solid #86efac',
       }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span style={{ fontSize: '20px' }}>🟢</span>
-          <div>
-            <div style={{ fontSize: '11px', fontWeight: 800, color: '#16a34a' }}>
-              ไม่ใช่ภาวะติดเชื้อในกระแสเลือด
-            </div>
-            <div style={{ fontSize: '10px', color: '#4ade80', marginTop: '2px' }}>
-              แพทย์ Rule Out Sepsis — จบกระบวนการสำหรับผู้ป่วยรายนี้
-            </div>
-            <div style={{ fontSize: '9px', color: '#86efac', marginTop: '2px' }}>
-              โดย {currentData?.ruledOutBy || 'แพทย์เวร ER'} · {currentData?.ruledOutAt
-                ? new Date(currentData.ruledOutAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
-                : '--'} น.
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span style={{ fontSize: '20px' }}>🟢</span>
+            <div>
+              <div style={{ fontSize: '11px', fontWeight: 800, color: '#16a34a' }}>
+                ไม่ใช่ภาวะติดเชื้อในกระแสเลือด
+              </div>
+              <div style={{ fontSize: '10px', color: '#4ade80', marginTop: '2px' }}>
+                แพทย์ Rule Out Sepsis — จบกระบวนการสำหรับผู้ป่วยรายนี้
+              </div>
+              <div style={{ fontSize: '9px', color: '#86efac', marginTop: '2px' }}>
+                โดย {currentData?.ruledOutBy || 'แพทย์เวร ER'} · {currentData?.ruledOutAt
+                  ? new Date(currentData.ruledOutAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
+                  : '--'} น.
+              </div>
             </div>
           </div>
+          <span
+            style={{
+              fontSize: '9px', fontWeight: 700, padding: '2px 8px', borderRadius: '5px',
+              background: '#f0fdf4', color: '#16a34a', border: '1px solid #86efac',
+              fontFamily: 'inherit', userSelect: 'none', pointerEvents: 'none',
+            }}
+          >
+            🟢 ไม่ยืนยัน (Rule Out)
+          </span>
         </div>
       </div>
     );
@@ -100,26 +111,15 @@ function DoctorConfirmButton({ item, phaseUnlocked }: { item: ChecklistItem; pha
           </div>
           <div style={{ fontSize: '10px', fontWeight: 700, color: '#16a34a', marginTop: '2px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
             <span>✅ แพทย์ยืนยัน {item.completedBy} เมื่อ {new Date(item.completedAt!).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })} น.</span>
-            {!isReadOnly && !isRuledOut && (
-              <button
-                type="button"
-                id="btn-rule-out-from-confirmed"
-                onClick={() => {
-                  if (!checkClinicalAuthOrPrompt()) return;
-                  const curUser = useRTSASStore.getState().currentUser;
-                  const actorName = curUser?.name || 'แพทย์เวร';
-                  ruleOutSepsis(actorName);
-                  showToast('จบกระบวนการ — แพทย์ Rule Out Sepsis', 'success', 5000);
-                }}
-                style={{
-                  fontSize: '9px', fontWeight: 700, padding: '2px 8px', borderRadius: '5px',
-                  background: '#f0fdf4', color: '#16a34a', border: '1px solid #86efac',
-                  cursor: 'pointer', fontFamily: 'inherit',
-                }}
-              >
-                🟢 ไม่ยืนยัน (Rule Out)
-              </button>
-            )}
+            <span
+              style={{
+                fontSize: '9px', fontWeight: 700, padding: '2px 8px', borderRadius: '5px',
+                background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5',
+                fontFamily: 'inherit', userSelect: 'none', pointerEvents: 'none',
+              }}
+            >
+              🔴 ยืนยันติดเชื้อ
+            </span>
           </div>
         </div>
       </div>
@@ -307,8 +307,16 @@ function DoctorConfirmButton({ item, phaseUnlocked }: { item: ChecklistItem; pha
 }
 
 function ChecklistItemRow({ item, phaseUnlocked }: { item: ChecklistItem; phaseUnlocked: boolean }) {
-  const { completeChecklistItem, updateChecklistInput, skipChecklistItem, patientData, selectedPatient } = useRTSASStore();
+  const { completeChecklistItem, updateChecklistInput, editCompletedChecklistInput, skipChecklistItem, patientData, selectedPatient } = useRTSASStore();
   const [inputVal, setInputVal] = useState(item.inputValue ?? '');
+  const [isEditingCompleted, setIsEditingCompleted] = useState(false);
+  const [editVal, setEditVal] = useState(item.inputValue ?? '');
+
+  useEffect(() => {
+    if (!isEditingCompleted) {
+      setEditVal(item.inputValue ?? '');
+    }
+  }, [item.inputValue, isEditingCompleted]);
 
   if (item.id === 'doctor_confirm') {
     return <DoctorConfirmButton item={item} phaseUnlocked={phaseUnlocked} />;
@@ -453,9 +461,109 @@ function ChecklistItemRow({ item, phaseUnlocked }: { item: ChecklistItem; phaseU
           </div>
         )}
 
-        {/* Completed input value */}
-        {item.requiresInput && isCompleted && item.inputValue && (
-          <div style={{ fontSize: '10px', fontWeight: 700, color: '#2563eb', marginTop: '2px' }}>{item.inputValue}</div>
+        {/* Completed input value (with inline edit support for IV Fluid when not read-only) */}
+        {item.requiresInput && isCompleted && (
+          item.id === 'iv_fluid' && isEditingCompleted && !isReadOnly ? (
+            <div style={{ marginTop: '6px' }} onClick={(e) => e.stopPropagation()}>
+              <label style={{ fontSize: '9px', fontWeight: 700, color: '#475569', display: 'block', marginBottom: '3px' }}>
+                แก้ไข{item.inputLabel || 'รายละเอียดสารน้ำ'}
+              </label>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  id={`edit-completed-input-${item.id}`}
+                  value={editVal}
+                  autoFocus
+                  onChange={(e) => setEditVal(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && editVal.trim()) {
+                      if (!checkClinicalAuthOrPrompt()) return;
+                      const curUser = useRTSASStore.getState().currentUser;
+                      const actor = curUser?.name || 'พยาบาลห้องฉุกเฉิน';
+                      editCompletedChecklistInput(item.id, editVal.trim(), actor);
+                      setIsEditingCompleted(false);
+                      showToast(`แก้ไขรายละเอียด ${label} สำเร็จ`, 'success', 2000);
+                    } else if (e.key === 'Escape') {
+                      setEditVal(item.inputValue ?? '');
+                      setIsEditingCompleted(false);
+                    }
+                  }}
+                  placeholder={item.inputLabel ?? 'ระบุรายละเอียด...'}
+                  style={{
+                    flex: 1, minWidth: 0, padding: '5px 8px',
+                    border: '1px solid #93c5fd', borderRadius: '6px',
+                    fontSize: '10px', background: '#fff',
+                    fontFamily: 'inherit', color: '#1e293b',
+                    outline: 'none',
+                  }}
+                />
+                <button
+                  type="button"
+                  id={`btn-save-edit-${item.id}`}
+                  disabled={!editVal.trim()}
+                  onClick={() => {
+                    if (!editVal.trim()) return;
+                    if (!checkClinicalAuthOrPrompt()) return;
+                    const curUser = useRTSASStore.getState().currentUser;
+                    const actor = curUser?.name || 'พยาบาลห้องฉุกเฉิน';
+                    editCompletedChecklistInput(item.id, editVal.trim(), actor);
+                    setIsEditingCompleted(false);
+                    showToast(`แก้ไขรายละเอียด ${label} สำเร็จ`, 'success', 2000);
+                  }}
+                  style={{
+                    padding: '5px 10px', fontSize: '10px', fontWeight: 700,
+                    color: '#fff', borderRadius: '6px', border: 'none',
+                    background: editVal.trim() ? '#2563eb' : '#94a3b8',
+                    cursor: editVal.trim() ? 'pointer' : 'not-allowed',
+                    fontFamily: 'inherit', whiteSpace: 'nowrap',
+                  }}
+                >
+                  บันทึก
+                </button>
+                <button
+                  type="button"
+                  id={`btn-cancel-edit-${item.id}`}
+                  onClick={() => {
+                    setEditVal(item.inputValue ?? '');
+                    setIsEditingCompleted(false);
+                  }}
+                  style={{
+                    padding: '5px 8px', fontSize: '10px', fontWeight: 600,
+                    color: '#475569', borderRadius: '6px', border: '1px solid #cbd5e1',
+                    background: '#f8fafc', cursor: 'pointer',
+                    fontFamily: 'inherit', whiteSpace: 'nowrap',
+                  }}
+                >
+                  ยกเลิก
+                </button>
+              </div>
+            </div>
+          ) : item.inputValue ? (
+            <div className="flex items-center gap-2 flex-wrap" style={{ marginTop: '3px' }}>
+              <span style={{ fontSize: '10px', fontWeight: 700, color: '#2563eb' }}>{item.inputValue}</span>
+              {item.id === 'iv_fluid' && !isReadOnly && (
+                <button
+                  type="button"
+                  id={`btn-edit-completed-${item.id}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!checkClinicalAuthOrPrompt()) return;
+                    setEditVal(item.inputValue ?? '');
+                    setIsEditingCompleted(true);
+                  }}
+                  style={{
+                    padding: '1px 7px', fontSize: '9px', fontWeight: 700,
+                    color: '#1d4ed8', background: '#eff6ff',
+                    border: '1px solid #bfdbfe', borderRadius: '5px',
+                    cursor: 'pointer', fontFamily: 'inherit',
+                  }}
+                  title="แก้ไขรายละเอียดสารน้ำ (เวลาที่ให้สารน้ำเดิมจะไม่เปลี่ยนแปลง)"
+                >
+                  ✏️ แก้ไข
+                </button>
+              )}
+            </div>
+          ) : null
         )}
 
         {/* Status */}
